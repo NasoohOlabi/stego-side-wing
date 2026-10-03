@@ -41,7 +41,7 @@ DEFAULT_ROOT = (
     _REPO_ROOT / "datasets" / "prep_runs" / "LUCID" / "tangents_db_v1_fresh"
 )
 _LOG = logger.bind(component="LucidFreshResearchService")
-_STOP = False
+_stop = False
 
 
 class ServiceState(BaseModel):
@@ -109,13 +109,13 @@ def _corpus_counts(root: Path) -> dict[str, int]:
 
 
 def _request_stop(*_args: object) -> None:
-    global _STOP
-    _STOP = True
+    global _stop
+    _stop = True
     _LOG.warning("lucid_fresh_research_stop_signal")
 
 
 def _stop_requested(root: Path) -> bool:
-    return _STOP or _stop_path(root).exists()
+    return _stop or _stop_path(root).exists()
 
 
 def _sleep_with_stop_checks(root: Path, *, seconds: float, state: ServiceState) -> bool:
@@ -165,7 +165,8 @@ def _run_one_cycle(
         on_progress=_log_progress,
         use_search_fallbacks=use_search_fallbacks,
     )
-    prep = result.get("prep") if isinstance(result.get("prep"), dict) else {}
+    prep_result = result.get("prep")
+    prep = prep_result if isinstance(prep_result, dict) else {}
     state.last_prep_result = result
     state.last_stop_reason = str(prep.get("stop_reason") or "")
     state.last_quota_detected = bool(prep.get("quota_detected"))

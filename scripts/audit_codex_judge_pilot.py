@@ -30,7 +30,7 @@ def _metric_audit(
     valid = [
         row for row in rows if row.get("error") is None and isinstance(row.get("result"), dict)
     ]
-    answers = [row.get("answer") for row in valid if isinstance(row.get("answer"), dict)]
+    answers = [answer for row in valid if isinstance(answer := row.get("answer"), dict)]
     index_key = {
         "standout": "inserted_index",
         "weak_link": "weakest_index",

@@ -1158,6 +1158,11 @@ def main() -> None:
         )
 
 
+# Public experiment interfaces; retain legacy helper names for compatibility.
+run_sample = _run_sample
+write_json = _write_json
+
+
 if __name__ == "__main__":
     append_current_pid_to_log()
     main()

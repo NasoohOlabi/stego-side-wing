@@ -299,7 +299,7 @@ def _run_one(
         default_secret="barb-campaign-security-profile-secret",
     ):
         try:
-            entry = e2e._run_sample(
+            entry = e2e.run_sample(
                 run_id=str(campaign["run_id"]),
                 variant=variant,
                 post_id=post_id,
@@ -328,7 +328,7 @@ def _run_one(
                 "error": f"{type(exc).__name__}: {exc}",
                 "ts": _utc_now(),
             }
-            e2e._write_json(profile_dir / "failures" / f"{sample_label}.json", failure)
+            e2e.write_json(profile_dir / "failures" / f"{sample_label}.json", failure)
             return {"ok": False, "failure": failure}
 
 

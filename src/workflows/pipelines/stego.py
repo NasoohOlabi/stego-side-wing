@@ -826,7 +826,8 @@ class StegoPipeline:
                 body = " ".join(body.split())
                 if body:
                     chain_lines.append(f"{name}: {body}")
-        intent = sample.get("lucid_intent") if isinstance(sample.get("lucid_intent"), dict) else {}
+        raw_intent = sample.get("lucid_intent")
+        intent = raw_intent if isinstance(raw_intent, dict) else {}
         angle_goal = (
             " / ".join(
                 str(intent.get(key) or "").strip()

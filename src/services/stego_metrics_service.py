@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 from loguru import logger
 from pydantic import validate_call
@@ -321,7 +321,7 @@ def run_perplexity_metrics(
         ) from exc
     resolved_device = resolve_device(torch, device)
     tokenizer = _from_pretrained_offline_first(AutoTokenizer, model_name)
-    causal_lm = cast(Any, _from_pretrained_offline_first(AutoModelForCausalLM, model_name))
+    causal_lm = _from_pretrained_offline_first(AutoModelForCausalLM, model_name)
     causal_lm.to(resolved_device)
     causal_lm.eval()
     max_length = int(getattr(causal_lm.config, "n_positions", 1024))
@@ -835,7 +835,7 @@ def _perplexity_one_text(
     model_key = (model_name, resolved)
     causal_lm = _PERPLEXITY_MODELS.get(model_key)
     if causal_lm is None:
-        causal_lm = cast(Any, _from_pretrained_offline_first(AutoModelForCausalLM, model_name))
+        causal_lm = _from_pretrained_offline_first(AutoModelForCausalLM, model_name)
         causal_lm.to(resolved)
         causal_lm.eval()
         _PERPLEXITY_MODELS[model_key] = causal_lm
@@ -1019,3 +1019,7 @@ def list_metrics_history(
         _append_glob_rows(rows, metrics_dir, "divergence_metrics_*.json", "divergence", root)
     rows.sort(key=lambda x: x[0], reverse=True)
     return [row for _, row in rows[:cap]]
+
+
+# Public experiment interfaces; retain legacy helper names for compatibility.
+kl_jsd_pair = _kl_jsd_pair

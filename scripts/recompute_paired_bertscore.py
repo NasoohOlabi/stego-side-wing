@@ -100,10 +100,10 @@ def main() -> int:
 
     summary_path = rows_path.with_name("summary.json")
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    summary["methods"] = build._summary(rows)
-    summary["methods_clustered_by_post"] = build._clustered_method_summary(rows)
-    summary["row_level_descriptive_statistics"] = build._row_level_paired_stats(rows)
-    summary["paired_statistics"] = build._clustered_paired_stats(rows)
+    summary["methods"] = build.method_summary(rows)
+    summary["methods_clustered_by_post"] = build.clustered_method_summary(rows)
+    summary["row_level_descriptive_statistics"] = build.row_level_paired_stats(rows)
+    summary["paired_statistics"] = build.clustered_paired_stats(rows)
     summary["bertscore_recomputed"] = {
         "input": str(rows_path),
         "model": args.bertscore_model,

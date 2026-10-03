@@ -1116,5 +1116,12 @@ def main() -> int:
     return 0
 
 
+# Public experiment interfaces; retain legacy helper names for compatibility.
+method_summary = _summary
+clustered_method_summary = _clustered_method_summary
+row_level_paired_stats = _row_level_paired_stats
+clustered_paired_stats = _clustered_paired_stats
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

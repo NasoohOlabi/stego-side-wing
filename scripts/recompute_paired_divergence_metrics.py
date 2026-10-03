@@ -27,8 +27,8 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from services.stego_metrics_service import (  # noqa: E402
-    _kl_jsd_pair,
     extract_comment_counter,
+    kl_jsd_pair,
     load_global_stats,
     tokenize,
 )
@@ -68,8 +68,8 @@ def _recompute_row(
     stego_counter = Counter(tokenize(stego))
     post_id = str(row.get("post_id") or "")
     primary = primary_by_post.get(post_id)
-    kl_p, jsd_p = _kl_jsd_pair(stego_counter, primary, alpha)
-    kl_g, jsd_g = _kl_jsd_pair(stego_counter, global_counter, alpha)
+    kl_p, jsd_p = kl_jsd_pair(stego_counter, primary, alpha)
+    kl_g, jsd_g = kl_jsd_pair(stego_counter, global_counter, alpha)
     row["kl_matched_post"] = kl_p
     row["jsd_matched_post"] = jsd_p
     row["kl_global_corpus"] = kl_g
@@ -111,10 +111,10 @@ def main() -> int:
 
     summary_path = comparison_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    summary["methods"] = build._summary(rows)
-    summary["methods_clustered_by_post"] = build._clustered_method_summary(rows)
-    summary["row_level_descriptive_statistics"] = build._row_level_paired_stats(rows)
-    summary["paired_statistics"] = build._clustered_paired_stats(rows)
+    summary["methods"] = build.method_summary(rows)
+    summary["methods_clustered_by_post"] = build.clustered_method_summary(rows)
+    summary["row_level_descriptive_statistics"] = build.row_level_paired_stats(rows)
+    summary["paired_statistics"] = build.clustered_paired_stats(rows)
     summary["divergence_recomputed"] = {
         "source_rows": str(source_path),
         "dataset_dir": str(dataset_dir),

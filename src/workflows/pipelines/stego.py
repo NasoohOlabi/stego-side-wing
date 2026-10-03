@@ -1577,3 +1577,11 @@ class StegoPipeline:
             bool(result.get("succeeded")),
         )
         return result
+
+
+    # Public experiment interfaces; retain legacy helper names for compatibility.
+    augment_post = _augment_post
+    build_samples = _build_samples
+    generate_candidate_groups = _generate_candidate_groups
+    evaluate_candidate_groups = _evaluate_candidate_groups
+    sharpen_until_accepted = _sharpen_until_accepted

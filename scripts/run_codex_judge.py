@@ -225,5 +225,9 @@ def main() -> int:
     return 0
 
 
+# Public experiment interfaces; retain legacy helper names for compatibility.
+run_judge_task = _run
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

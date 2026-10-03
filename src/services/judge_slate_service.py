@@ -232,3 +232,10 @@ def build_attribution(
             ("human", rng.choice(comments)),
         ]
     ]
+
+
+# Public experiment interfaces; retain legacy helper names for compatibility.
+task_base = _base
+numbered = _numbered
+post_fields = _post_fields
+task_seed = _seed

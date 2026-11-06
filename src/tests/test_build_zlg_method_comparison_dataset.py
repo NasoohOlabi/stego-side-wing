@@ -272,6 +272,99 @@ def test_zlg_capacity_fields_preserve_explicit_accounting() -> None:
     assert fields["total_embedded_bits"] == 71
 
 
+@pytest.mark.parametrize(
+    ("decode_ok", "expected_verified_bits", "expected_channel", "expected_status"),
+    [
+        (True, 40, "token_assisted", "verified"),
+        (False, 0, "token_assisted", "failed"),
+    ],
+)
+def test_zlg_evidence_fields_zero_verified_bits_on_reveal_failure(
+    decode_ok: bool, expected_verified_bits: int, expected_channel: str, expected_status: str
+) -> None:
+    module = _load_module()
+
+    fields = module._zlg_evidence_fields(
+        {"decode_ok": decode_ok, "payload_bytes_actual": 5, "encoded_bits": 48}
+    )
+
+    assert fields["actual_transmitted_physical_bits"] == 48
+    assert fields["independently_verified_payload_bits"] == expected_verified_bits
+    assert fields["recovery_channel"] == expected_channel
+    assert fields["recovery_status"] == expected_status
+
+
+def test_selection_evidence_fields_do_not_call_budget_encoded_or_verified() -> None:
+    module = _load_module()
+
+    fields = module._selection_evidence_fields(
+        recoverable_capacity_bits=14,
+        physical_selection_width_bits=15,
+        receiver_success=True,
+    )
+
+    assert fields["offered_selection_budget_bits"] == 14
+    assert fields["actual_transmitted_physical_bits"] is None
+    assert fields["physical_selection_width_bits"] == 15
+    # The frozen audit-assisted recovery does not independently verify this payload.
+    assert fields["independently_verified_payload_bits"] == 0
+    assert fields["recovery_channel"] == "audit_assisted"
+    assert fields["evidence_schema_version"] == "zlg_method_comparison_dataset_v2"
+
+
+@pytest.mark.parametrize("receiver_success", [True, False])
+@pytest.mark.parametrize("physical_bits", [15, None])
+def test_refresh_selection_capacity_keeps_budget_out_of_legacy_encoded_fields(
+    tmp_path: Path, monkeypatch, receiver_success: bool, physical_bits: int | None
+) -> None:
+    module = _load_module()
+    output_file = tmp_path / "source.json"
+    output_file.write_text("{}", encoding="utf-8")
+    rows = [
+        {
+            "method": "our_method",
+            "source_output_file": str(output_file),
+            "post_id": "p1",
+            "decode_ok": receiver_success,
+            "payload_bits_encoded": 88,
+            "total_embedded_bits": 88,
+        }
+    ]
+    if physical_bits is not None:
+        rows[0]["physical_selection_bits"] = physical_bits
+    monkeypatch.setattr(module, "_read_json", lambda _path: [{"post": {"angles": ["a"]}}])
+    monkeypatch.setattr(
+        module,
+        "selection_channel_capacity_report",
+        lambda _post: {"recoverable_capacity_bits": 14},
+    )
+
+    assert module._refresh_recoverable_capacity(rows) == 1
+
+    assert rows[0]["offered_selection_budget_bits"] == 14
+    assert rows[0]["actual_transmitted_physical_bits"] is None
+    assert rows[0]["physical_selection_width_bits"] == physical_bits
+    assert rows[0]["independently_verified_payload_bits"] == 0
+    assert rows[0]["payload_bits_encoded"] == 88
+    assert rows[0]["total_embedded_bits"] == 88
+    assert rows[0]["evidence_accounting_projection_version"] == "zlg_method_comparison_dataset_v2"
+
+
+def test_refresh_selection_capacity_never_marks_a_failed_receiver_as_verified() -> None:
+    module = _load_module()
+    row = {"method": "our_method", "decode_ok": False}
+
+    module._apply_selection_evidence_fields(
+        row, recoverable_capacity_bits=14, physical_selection_width_bits=15,
+        receiver_success=False,
+    )
+
+    assert row["offered_selection_budget_bits"] == 14
+    assert row["independently_verified_payload_bits"] == 0
+    assert row["recovery_channel"] == "none"
+    assert row["legacy_source_schema"] == "unversioned_legacy"
+
+
 def _tangent_report(*, search: int, relaxed: bool = False) -> dict:
     return {
         "kept_count": 4,

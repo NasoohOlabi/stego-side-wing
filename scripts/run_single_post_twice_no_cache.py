@@ -1,4 +1,4 @@
-"""Run one post twice with fresh sender/receiver caches for each pass."""
+"""Repeat-determinism benchmark: encode/decode one post N times with a fresh cache each pass."""
 
 from __future__ import annotations
 
@@ -26,19 +26,12 @@ from workflows.utils.protocol_utils import stable_hash  # noqa: E402
 RUNS_ROOT = _REPO_ROOT / "metrics" / "single_post_twice_no_cache_runs"
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"Expected JSON object: {path}")
-    return payload
-
-
 def _write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _resolve_post(post_id: str | None, dataset_dir: Path) -> str:
+def _resolve_post(post_id: str | None, _dataset_dir: Path) -> str:
     if isinstance(post_id, str) and post_id.strip():
         return Path(post_id.strip()).stem
     backend = BackendAPIAdapter()
@@ -66,6 +59,32 @@ def _run_once(*, base: Path, post_id: str, payload: str | None, tag: str | None)
     )
 
 
+def _stego_hash(result: dict[str, Any]) -> str:
+    stego = result.get("stego")
+    text = stego.get("stego_text", "") if isinstance(stego, dict) else ""
+    return stable_hash(str(text))
+
+
+def summarize_repeats(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate pass/fail for N independent encode/decode passes of the same post."""
+    if len(results) < 2:
+        raise ValueError("repeats must be >= 2")
+    succeeded = [bool(row.get("succeeded")) for row in results]
+    stego_hashes = [_stego_hash(row) for row in results]
+    receiver_hashes = [stable_hash(row.get("receiver", {})) for row in results]
+    return {
+        "repeats": len(results),
+        "all_succeeded": all(succeeded),
+        "same_succeeded": len(set(succeeded)) == 1,
+        "same_stego_hash": len(set(stego_hashes)) == 1,
+        "same_receiver_hash": len(set(receiver_hashes)) == 1,
+        "determinism_pass": len(set(succeeded)) == 1
+        and len(set(stego_hashes)) == 1
+        and len(set(receiver_hashes)) == 1,
+        "pass_succeeded": succeeded,
+    }
+
+
 def run_single_post_twice_no_cache(
     *,
     post_id: str | None,
@@ -74,7 +93,10 @@ def run_single_post_twice_no_cache(
     dataset_dir: Path,
     run_dir: Path | None,
     overwrite: bool,
+    repeats: int = 2,
 ) -> dict[str, Any]:
+    if repeats < 2:
+        raise ValueError("repeats must be >= 2")
     resolved_post_id = _resolve_post(post_id, dataset_dir)
     resolved_run_dir = (
         run_dir or RUNS_ROOT / f"single_post_{resolved_post_id}_{uuid4().hex}"
@@ -86,7 +108,7 @@ def run_single_post_twice_no_cache(
     resolved_run_dir.mkdir(parents=True, exist_ok=True)
 
     results: list[dict[str, Any]] = []
-    for idx in (1, 2):
+    for idx in range(1, repeats + 1):
         pass_root = resolved_run_dir / f"pass_{idx}"
         if pass_root.exists():
             shutil.rmtree(pass_root)
@@ -95,34 +117,41 @@ def run_single_post_twice_no_cache(
         results.append(outcome)
         shutil.rmtree(pass_root, ignore_errors=True)
 
-    first = results[0]
-    second = results[1]
-    summary = {
+    aggregate = summarize_repeats(results)
+    summary: dict[str, Any] = {
         "run_id": str(get_run_id() or ""),
         "created_at_utc": datetime.now(UTC).isoformat(),
         "run_dir": str(resolved_run_dir),
         "post_id": resolved_post_id,
         "payload_hash": stable_hash(payload or ""),
         "tag": tag,
-        "pass_1": first,
-        "pass_2": second,
-        "same_succeeded": bool(first.get("succeeded")) == bool(second.get("succeeded")),
-        "same_stego_hash": stable_hash(str(first.get("stego", {}).get("stego_text", "")))
-        == stable_hash(str(second.get("stego", {}).get("stego_text", ""))),
-        "same_receiver_hash": stable_hash(first.get("receiver", {}))
-        == stable_hash(second.get("receiver", {})),
+        "passes": results,
+        **aggregate,
     }
+    if repeats == 2:
+        summary["pass_1"] = results[0]
+        summary["pass_2"] = results[1]
     _write_json(resolved_run_dir / "summary.json", summary)
     return summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run a single post twice with fresh sender/receiver caches each time."
+        description=(
+            "Repeat-determinism benchmark: run one post N times with a fresh "
+            "sender/receiver cache each pass. Writes metrics/single_post_twice_no_cache_runs/"
+            "<run>/summary.json. Not a viewer page."
+        )
     )
     parser.add_argument("--post-id", default=None)
     parser.add_argument("--payload", default=None)
     parser.add_argument("--tag", default=None)
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=2,
+        help="Independent passes with a wiped cache each time (default 2, minimum 2).",
+    )
     parser.add_argument(
         "--dataset-dir",
         default=str(_REPO_ROOT / "datasets" / "news_cleaned"),
@@ -140,6 +169,7 @@ def main() -> None:
         dataset_dir=Path(args.dataset_dir),
         run_dir=Path(args.run_dir).resolve() if args.run_dir else None,
         overwrite=bool(args.overwrite),
+        repeats=args.repeats,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

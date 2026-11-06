@@ -19,6 +19,12 @@ from pydantic import validate_call
 
 from infrastructure.config import get_workflow_codec_dictionary_limits_enabled
 from workflows.contracts import PostAugmentation
+from workflows.utils.oppression_codec import (
+    OPPRESSION_VERSION,
+    PointerEncoding,
+    decode_node_pointers,
+    encode_node_pointers,
+)
 from workflows.utils.text_utils import (
     build_post_text_dictionary,
     build_post_text_dictionary_report,
@@ -43,6 +49,9 @@ FRAME_CRC32_BITS = 32
 FRAME_HEADER_BITS = (
     len(FRAME_MAGIC) + FRAME_VERSION_BITS + FRAME_PAYLOAD_LENGTH_BITS + FRAME_CRC32_BITS
 )
+MULTI_FRAME_MAGIC = "1010010110100101"
+MULTI_FRAME_VERSION = "10"
+MULTI_FRAME_CRC_BITS = 32
 
 
 @validate_call
@@ -71,17 +80,20 @@ def decode_elias_gamma(bits: str, offset: int = 0) -> tuple[int, int] | None:
 
 @validate_call
 def build_multi_frame_stream(payload_bits: str, frame_count: int) -> dict[str, Any]:
-    """Build the compact count-and-length stream used by the multi-frame PoC."""
+    """Build a versioned count, length, payload, and CRC multi-frame stream."""
     if set(payload_bits) - {"0", "1"}:
         raise ValueError("Payload bits must contain only '0' and '1'")
     if not payload_bits:
         raise ValueError("Multi-frame payload bits must not be empty")
     count_bits = encode_elias_gamma(frame_count)
     length_bits = encode_elias_gamma(len(payload_bits))
-    control_bits = count_bits + length_bits
+    control_bits = MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION + count_bits + length_bits
+    checksum_bits = format(bits_crc32(payload_bits), f"0{MULTI_FRAME_CRC_BITS}b")
     return {
-        "stream_bits": control_bits + payload_bits,
+        "stream_bits": control_bits + payload_bits + checksum_bits,
         "control_bits": control_bits,
+        "integrity_bits": checksum_bits,
+        "protocol": "multi_frame_crc32_v2",
         "frame_count": frame_count,
         "payload_bit_length": len(payload_bits),
     }
@@ -89,8 +101,10 @@ def build_multi_frame_stream(payload_bits: str, frame_count: int) -> dict[str, A
 
 @validate_call
 def parse_multi_frame_stream(bits: str, expected_frame_count: int) -> dict[str, Any] | None:
-    """Parse a compact PoC stream, requiring declared count and zero padding."""
-    count = decode_elias_gamma(bits)
+    """Parse current CRC streams or legacy streams, marking legacy as unverified."""
+    versioned = bits.startswith(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION)
+    offset = len(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION) if versioned else 0
+    count = decode_elias_gamma(bits, offset)
     if count is None:
         return None
     frame_count, offset = count
@@ -101,7 +115,15 @@ def parse_multi_frame_stream(bits: str, expected_frame_count: int) -> dict[str, 
     payload_end = payload_start + payload_bit_length
     if frame_count != expected_frame_count or payload_end > len(bits):
         return None
-    padding_bits = bits[payload_end:]
+    checksum_end = payload_end + MULTI_FRAME_CRC_BITS if versioned else payload_end
+    if checksum_end > len(bits):
+        return None
+    checksum_bits = bits[payload_end:checksum_end]
+    if versioned and checksum_bits != format(
+        bits_crc32(bits[payload_start:payload_end]), f"0{MULTI_FRAME_CRC_BITS}b"
+    ):
+        return None
+    padding_bits = bits[checksum_end:]
     if set(padding_bits) - {"0"}:
         return None
     return {
@@ -109,6 +131,10 @@ def parse_multi_frame_stream(bits: str, expected_frame_count: int) -> dict[str, 
         "payload_bit_length": payload_bit_length,
         "payload_bits": bits[payload_start:payload_end],
         "control_bits": bits[:payload_start],
+        "protocol": "multi_frame_crc32_v2" if versioned else "multi_frame_count_length_v1",
+        "integrity_verified": versioned,
+        "integrity_bits": checksum_bits,
+        "protocol_overhead_bits": payload_start + len(checksum_bits),
         "padding_bits": padding_bits,
     }
 
@@ -336,7 +362,8 @@ def get_bit_width(max_value: int) -> int:
     return 1 if max_value == 1 else math.ceil(math.log2(max_value + 1))
 
 
-def _bits_crc32(bits: str) -> int:
+def bits_crc32(bits: str) -> int:
+    """Return CRC32 for an ASCII bit string."""
     return zlib.crc32(bits.encode("ascii")) & 0xFFFFFFFF
 
 
@@ -345,7 +372,7 @@ def frame_payload_bits(payload_bits: str) -> str:
     if set(payload_bits) - {"0", "1"}:
         raise ValueError("Payload bits must contain only '0' and '1'")
     length_bits = format(len(payload_bits), f"0{FRAME_PAYLOAD_LENGTH_BITS}b")
-    crc_bits = format(_bits_crc32(payload_bits), f"0{FRAME_CRC32_BITS}b")
+    crc_bits = format(bits_crc32(payload_bits), f"0{FRAME_CRC32_BITS}b")
     version_bits = format(FRAME_VERSION, f"0{FRAME_VERSION_BITS}b")
     return f"{FRAME_MAGIC}{version_bits}{length_bits}{crc_bits}{payload_bits}"
 
@@ -371,7 +398,7 @@ def parse_framed_payload_bits(bits: str) -> dict[str, Any]:
     if len(bits) < payload_end:
         raise ValueError("Framed payload is truncated")
     payload_bits = bits[cursor:payload_end]
-    actual_crc32 = _bits_crc32(payload_bits)
+    actual_crc32 = bits_crc32(payload_bits)
     if actual_crc32 != expected_crc32:
         raise ValueError("Framed payload checksum mismatch")
     return {
@@ -421,7 +448,48 @@ def build_dictionary_report(post: dict[str, Any]) -> dict[str, Any]:
 
 
 @validate_call
+def build_shared_payload_dictionary(posts: list[dict[str, Any]]) -> list[str]:
+    """Agree on one exact corpus across frozen posts, independent of feed ordering."""
+    return sorted({text for post in posts for text in build_dictionary(post)})
+
+
+@validate_call
 def compress_payload(payload: str, dictionary: list[str]) -> dict[str, Any]:
+    """Choose the shortest exact encoding, including OPPRESSION phrase-node IDs."""
+    legacy = _compress_payload_legacy(payload, dictionary)
+    legacy["codec"] = "character_span_v1" if legacy["method"] == "dictionary" else "utf8_v1"
+    legacy["legacyCompressedLength"] = legacy["compressedLength"]
+    legacy["pointerSavingsBits"] = 0
+    compact = encode_node_pointers(payload, dictionary)
+    if compact is None:
+        return legacy
+    # Document index D is impossible in the old format, reserving a safe version escape.
+    header = "11" + encode_int(len(dictionary), len(dictionary)) + OPPRESSION_VERSION
+    compressed = header + compact.bits
+    if len(compressed) >= int(legacy["compressedLength"]):
+        return legacy
+    return _compact_pointer_result(payload, compact, legacy, compressed)
+
+
+def _compact_pointer_result(
+    payload: str, compact: PointerEncoding, legacy: dict[str, Any], compressed: str
+) -> dict[str, Any]:
+    return {
+        "method": "dictionary",
+        "codec": "oppression_node_v1",
+        "payload": payload,
+        "compressed": compressed,
+        "compressedLength": len(compressed),
+        "originalLength": legacy["originalLength"],
+        "legacyCompressedLength": legacy["compressedLength"],
+        "pointerSavingsBits": int(legacy["compressedLength"]) - len(compressed),
+        "ratio": len(compressed) / (legacy["originalLength"] or 1),
+        "references": compact.references,
+    }
+
+
+@validate_call
+def _compress_payload_legacy(payload: str, dictionary: list[str]) -> dict[str, Any]:
     """Same semantics as legacy ``StegoPipeline._compress_payload``."""
     std_binary = to_binary_utf8(payload)
     std_length = 1 + len(std_binary)
@@ -597,13 +665,27 @@ def comment_selection_choice_count(post: dict[str, Any]) -> int:
 
 
 def comment_selection_index(post: dict[str, Any], parent_id: Any) -> int:
-    if not isinstance(parent_id, str) or not parent_id.strip():
+    """Legacy selection index; unknown parents historically collapse to root."""
+    index = observed_comment_selection_index(post, parent_id)
+    return 0 if index is None else index
+
+
+def observed_comment_selection_index(post: dict[str, Any], parent_id: Any) -> int | None:
+    """Return an observed parent index, preserving ``None`` for unknown references."""
+    if parent_id is None:
         return 0
+    if not isinstance(parent_id, str) or not parent_id.strip():
+        return None
+    post_id = post.get("id")
+    if isinstance(post_id, str) and post_id.strip():
+        post_aliases = {post_id, f"t3_{post_id}"}
+        if parent_id in post_aliases:
+            return 0
     parent_aliases = set(_comment_id_aliases(parent_id))
     for idx, comment in enumerate(flatten_comments(post.get("comments", [])), start=1):
         if parent_aliases & set(_comment_id_aliases(comment.get("id"))):
             return idx
-    return 0
+    return None
 
 
 def comment_bit_aliases_for_index(idx: int, post: dict[str, Any]) -> list[str]:
@@ -877,7 +959,9 @@ def recoverable_frame_bit_candidates_from_observations(
     """Recover the unique lossless selection representation for one frame."""
     comment_safe_width = _recoverable_width(comment_selection_choice_count(post))
     angle_safe_width = _recoverable_width(n_angles)
-    comment_index = comment_selection_index(post, parent_id)
+    comment_index = observed_comment_selection_index(post, parent_id)
+    if comment_index is None:
+        return []
     if comment_index >= (1 << comment_safe_width):
         return []
     if decoded_angle_index < 0 or decoded_angle_index >= (1 << angle_safe_width):
@@ -1010,7 +1094,7 @@ def decompress_after_embed_prefix(
     angle bits use ``recover_payload_with_compressed_full``.
     """
     del lc, la
-    if not compressed_full:
+    if not compressed_full or set(compressed_full) - {"0", "1"}:
         return None
 
     mode = compressed_full[0]
@@ -1065,6 +1149,13 @@ def _decompress_dictionary_bitstream(rem: str, dictionary: list[str]) -> str | N
         return ""
     if not dictionary:
         return None
+    escape = "1" + encode_int(len(dictionary), len(dictionary))
+    if rem.startswith(escape):
+        version_end = len(escape) + len(OPPRESSION_VERSION)
+        if rem[len(escape) : version_end] != OPPRESSION_VERSION:
+            return None
+        body = rem[version_end:]
+        return decode_node_pointers(body, dictionary) if body else None
     max_dict_index = len(dictionary)
     global_max_match = max(len(t) for t in dictionary)
     pos = 0

@@ -51,11 +51,21 @@ class GenSearchTermsPipeline:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_terms_v2 (
+                post_id TEXT NOT NULL,
+                cache_identity TEXT NOT NULL,
+                search_terms TEXT NOT NULL,
+                PRIMARY KEY (post_id, cache_identity)
+            )
+            """
+        )
         conn.commit()
         conn.close()
         self.cache_db_path = cache_db
 
-    def _get_cached_terms(self, post_id: str) -> list[str] | None:
+    def _get_cached_terms(self, post_id: str, cache_identity: str) -> list[str] | None:
         """Get cached search terms for a post."""
         if not hasattr(self, "_log"):
             object.__setattr__(self, "_log", logger.bind(component="GenSearchTermsPipeline"))
@@ -64,7 +74,8 @@ class GenSearchTermsPipeline:
             conn = sqlite3.connect(self.cache_db_path)
             try:
                 cursor = conn.execute(
-                    "SELECT search_terms FROM research_terms WHERE post_id = ?", (post_id,)
+                    "SELECT search_terms FROM research_terms_v2 WHERE post_id = ? AND cache_identity = ?",
+                    (post_id, cache_identity),
                 )
                 row = cursor.fetchone()
             finally:
@@ -106,7 +117,7 @@ class GenSearchTermsPipeline:
             )
             return None
 
-    def _cache_terms(self, post_id: str, terms: list[str]) -> None:
+    def _cache_terms(self, post_id: str, cache_identity: str, terms: list[str]) -> None:
         """Cache search terms for a post."""
         if not hasattr(self, "_log"):
             object.__setattr__(self, "_log", logger.bind(component="GenSearchTermsPipeline"))
@@ -114,8 +125,8 @@ class GenSearchTermsPipeline:
             conn = sqlite3.connect(self.cache_db_path)
             try:
                 conn.execute(
-                    "INSERT OR REPLACE INTO research_terms (post_id, search_terms) VALUES (?, ?)",
-                    (post_id, json.dumps(terms)),
+                    "INSERT OR REPLACE INTO research_terms_v2 (post_id, cache_identity, search_terms) VALUES (?, ?, ?)",
+                    (post_id, cache_identity, json.dumps(terms)),
                 )
                 conn.commit()
             finally:
@@ -178,13 +189,20 @@ class GenSearchTermsPipeline:
         llm_provider, llm_model = resolve_workflow_llm_provider_and_model(
             self.config.model or "mistral-nemo-instruct-2407-abliterated"
         )
+        cache_identity = stable_hash({
+            "version": 2,
+            "prompt_hash": stable_hash(prompt),
+            "system_prompt_hash": stable_hash(system_message),
+            "provider": llm_provider,
+            "model": llm_model,
+        })
         cache_hit = False
         cache_error = None
         cached_terms: list[str] | None = None
         cache_db_path = str(getattr(self, "cache_db_path", "") or "") or None
 
         if use_cache:
-            cached_terms = self._get_cached_terms(post_id)
+            cached_terms = self._get_cached_terms(post_id, cache_identity)
             cache_error = getattr(self, "_last_cache_error", None)
             cache_hit = cached_terms is not None
         if cached_terms is not None:
@@ -196,6 +214,7 @@ class GenSearchTermsPipeline:
                 event="gen_search_terms",
                 post_id=post_id,
                 cache_hit=True,
+                cache_identity=cache_identity,
                 cache_error=cache_error,
                 parse_mode="cache",
                 elapsed_ms=elapsed_ms,
@@ -215,6 +234,7 @@ class GenSearchTermsPipeline:
                 "cache_hit": True,
                 "cache_error": cache_error,
                 "cache_db_path": cache_db_path,
+                "cache_identity": cache_identity,
                 "parse_mode": "cache",
                 "elapsed_ms": elapsed_ms,
                 "retry_count": 0,
@@ -247,13 +267,14 @@ class GenSearchTermsPipeline:
             normalized_terms = self._normalize_terms(self._parse_terms(response))
             terms, capacity_meta = self._apply_terms_capacity(normalized_terms)
             if persist_cache:
-                self._cache_terms(post_id, normalized_terms)
+                self._cache_terms(post_id, cache_identity, normalized_terms)
             total_ms = int((time.perf_counter() - t_start) * 1000)
             self._log.info(
                 "gen_search_terms_generated",
                 event="gen_search_terms",
                 post_id=post_id,
                 cache_hit=cache_hit,
+                cache_identity=cache_identity,
                 cache_error=cache_error,
                 parse_mode=getattr(self, "_last_parse_mode", None),
                 elapsed_ms=total_ms,
@@ -277,6 +298,7 @@ class GenSearchTermsPipeline:
                 "cache_hit": False,
                 "cache_error": cache_error,
                 "cache_db_path": cache_db_path,
+                "cache_identity": cache_identity,
                 "parse_mode": getattr(self, "_last_parse_mode", None),
                 "elapsed_ms": total_ms,
                 "llm_elapsed_ms": llm_ms,
@@ -296,6 +318,7 @@ class GenSearchTermsPipeline:
                 event="gen_search_terms",
                 post_id=post_id,
                 cache_hit=cache_hit,
+                cache_identity=cache_identity,
                 cache_error=cache_error,
                 parse_mode=getattr(self, "_last_parse_mode", None),
                 elapsed_ms=elapsed_ms,
@@ -313,6 +336,7 @@ class GenSearchTermsPipeline:
                 "cache_hit": cache_hit,
                 "cache_error": cache_error,
                 "cache_db_path": cache_db_path,
+                "cache_identity": cache_identity,
                 "parse_mode": getattr(self, "_last_parse_mode", None),
                 "elapsed_ms": elapsed_ms,
                 "retry_count": int(llm_meta.get("retry_count", 0) or 0),

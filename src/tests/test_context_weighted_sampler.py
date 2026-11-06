@@ -3,6 +3,8 @@ from __future__ import annotations
 import pytest
 
 from workflows.pipelines.gen_angles import GenAnglesPipeline
+from workflows.pipelines.receiver import build_pre_sender_post_all
+from workflows.pipelines.stego_comment_tree import append_comment_to_tree
 from workflows.utils.angle_artifact import (
     ParentConditionedAngleArtifact,
     assert_single_sampler_lane,
@@ -109,7 +111,9 @@ def test_root_and_nested_parent_have_distinct_identity() -> None:
 def test_missing_body_and_parent_fail() -> None:
     post = _post()
     post["selftext"] = ""
-    with pytest.raises(ValueError, match="non-empty post body"):
+    assert build_context_dictionary_bundle(post, None, _config())["texts"][0] == post["title"]
+    post["title"] = ""
+    with pytest.raises(ValueError, match="post text or a title"):
         build_context_dictionary_bundle(post, None, _config())
     with pytest.raises(ValueError, match="Selected parent is missing"):
         build_context_dictionary_bundle(_post(), "missing", _config())
@@ -129,14 +133,59 @@ def test_missing_research_redistributes_to_comments() -> None:
     assert result["report"]["source_counts"]["search_results"] == 0
 
 
+def test_reply_chain_only_excludes_siblings_children_and_research() -> None:
+    post = _post()
+    post["selftext"] = ""
+    result = build_context_dictionary_bundle(
+        post, "c2", _config().model_copy(update={"reply_chain_only": True})
+    )
+    assert result["texts"][0] == post["title"]
+    assert [entry.get("comment_id") for entry in result["entries"][1:]] == ["c2", "c1"]
+    assert all(entry["source"] != "search_results" for entry in result["entries"])
+    with pytest.raises(ValueError, match="needs room"):
+        build_context_dictionary_bundle(
+            post, "c2", _config().model_copy(update={"reply_chain_only": True, "comment_cap": 0})
+        )
+
+
 def test_gen_angles_persists_parent_conditioned_artifact(monkeypatch) -> None:
     monkeypatch.setenv("WORKFLOW_CONTEXT_SAMPLER", "context_weighted_v2")
+    monkeypatch.setenv("WORKFLOW_CONTEXT_REPLY_CHAIN_ONLY", "on")
     monkeypatch.setenv("WORKFLOW_ANGLES_GENERATION_MODE", "extractive_zero_kld")
     output = GenAnglesPipeline().preview_post(_post(), selected_parent_id="c2")
     artifact = ParentConditionedAngleArtifact.model_validate(output["post"]["angle_artifact"])
     assert artifact.selected_parent_id == "c2"
     assert artifact.dictionary_id == output["report"]["dictionary_id"]
     assert artifact.tangent_hash == output["report"]["angles_hash"]
+    assert output["report"]["input_source_counts"] == {
+        "post": 1,
+        "comments": 2,
+        "search_results": 0,
+    }
+    assert output["report"]["input_sample_entries"][1]["source_id"] == "c2"
+    assert all(angle["source_document"] < 3 for angle in output["post"]["angles"])
+
+
+def test_reply_chain_codebook_rebuilds_after_sender_comment_removal(monkeypatch) -> None:
+    monkeypatch.setenv("WORKFLOW_CONTEXT_SAMPLER", "context_weighted_v2")
+    monkeypatch.setenv("WORKFLOW_CONTEXT_REPLY_CHAIN_ONLY", "on")
+    monkeypatch.setenv("WORKFLOW_ANGLES_GENERATION_MODE", "extractive_zero_kld")
+    original = _post()
+    visible = {
+        **original,
+        "comments": append_comment_to_tree(
+            original["comments"],
+            {"id": "sender1", "author": "sender", "parent_id": "c2", "body": "A reply"},
+            "c2",
+        ),
+    }
+    pipeline = GenAnglesPipeline()
+    sender = pipeline.preview_post(original, selected_parent_id="c2")["post"]
+    receiver = pipeline.preview_post(
+        build_pre_sender_post_all(visible, "sender"), selected_parent_id="c2"
+    )["post"]
+    assert sender["angle_artifact"] == receiver["angle_artifact"]
+    assert sender["angles"] == receiver["angles"]
 
 
 def test_mixed_sampler_lane_is_rejected() -> None:

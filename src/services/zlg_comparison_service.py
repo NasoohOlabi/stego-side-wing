@@ -627,6 +627,7 @@ class ComparisonInput:
     cover_texts: list[str]
     max_retries: int = 3
     do_reveal_check: bool = True
+    use_token_assisted_reveal: bool = True
     request_timeout_seconds: int = 3600
     corpus: str = DEFAULT_CORPUS
     seed: int = 2023
@@ -769,6 +770,11 @@ def _run_comparison_sample(sample: ComparisonInput) -> dict[str, Any]:
                     "target_bits": int(best.get("total_target_bits") or 0),
                     "payload_bytes_target": int(best.get("payload_bytes") or 0),
                     "payload_bytes_actual": int(best.get("payload_bytes") or 0),
+                    "actual_transmitted_physical_bits": int(best.get("used_bits") or best.get("total_used_bits") or 0),
+                    "recovery_channel": "token_assisted",
+                    "recovery_side_information": [
+                        "stego_token_ids", "payload_bits_len", "context_seed", "effective_prompt_hash"
+                    ],
                     "stegotext": best.get("stegotext")
                     if isinstance(best.get("stegotext"), str)
                     else None,
@@ -800,7 +806,12 @@ def _run_comparison_sample(sample: ComparisonInput) -> dict[str, Any]:
         }
 
     last_rejected_stegotext: str | None = None
+    decode_ok: bool | None = None
+    stego_token_ids: Any = None
+    context_seed: Any = None
+    effective_prompt_hash: Any = None
     for attempt in range(1, sample.max_retries + 1):
+        decode_ok = None
         # Stride well clear of the +1/+2 seed offsets run_comparison_frames and
         # _verified_frame apply, so retry prompts never collide with a sibling
         # carrier's. Attempt 1 keeps the caller's seed exactly.
@@ -908,24 +919,27 @@ def _run_comparison_sample(sample: ComparisonInput) -> dict[str, Any]:
             last_rejected_stegotext = stegotext
             continue
 
-        decode_ok: bool | None = None
         if sample.do_reveal_check:
             try:
-                reveal_resp = post_json(
-                    reveal_url,
-                    {
-                        "prompt": prompt,
-                        "stegotext": stegotext,
+                reveal_payload = {
+                    "prompt": prompt,
+                    "stegotext": stegotext,
+                    "payload_bits_len": payload_bits_len,
+                    "threshold": sample.threshold,
+                    "temperature": sample.temperature,
+                    "temperature_alpha": sample.temperature_alpha,
+                    "max_bpw": sample.max_bpw,
+                    "__timeout_seconds__": sample.request_timeout_seconds,
+                }
+                if sample.use_token_assisted_reveal:
+                    reveal_payload.update({
                         "stego_token_ids": stego_token_ids,
                         "context_seed": context_seed,
                         "effective_prompt_hash": effective_prompt_hash,
-                        "payload_bits_len": payload_bits_len,
-                        "threshold": sample.threshold,
-                        "temperature": sample.temperature,
-                        "temperature_alpha": sample.temperature_alpha,
-                        "max_bpw": sample.max_bpw,
-                        "__timeout_seconds__": sample.request_timeout_seconds,
-                    },
+                    })
+                reveal_resp = post_json(
+                    reveal_url,
+                    reveal_payload,
                 )
             except Exception as exc:
                 failure_reason = f"reveal_request_failed: {exc}"
@@ -963,6 +977,18 @@ def _run_comparison_sample(sample: ComparisonInput) -> dict[str, Any]:
             "payload_bytes_target": target_bytes,
             "payload_bytes_actual": payload_bytes_actual,
             "encoded_bits": int(used_bits) if isinstance(used_bits, (int, float)) else None,
+            "actual_transmitted_physical_bits": int(used_bits) if isinstance(used_bits, (int, float)) else None,
+            "recovery_channel": (
+                "not_checked" if not sample.do_reveal_check
+                else "token_assisted" if sample.use_token_assisted_reveal and stego_token_ids is not None
+                else "text_only"
+            ),
+            "recovery_side_information": (
+                ["payload_bits_len"] if not sample.do_reveal_check else
+                ["payload_bits_len"]
+                + (["context_seed", "effective_prompt_hash", "stego_token_ids"]
+                   if sample.use_token_assisted_reveal and stego_token_ids is not None else [])
+            ),
             "target_bits": int(target_bits) if isinstance(target_bits, (int, float)) else None,
             "stegotext": stegotext,
             "decode_ok": decode_ok,
@@ -993,7 +1019,15 @@ def _run_comparison_sample(sample: ComparisonInput) -> dict[str, Any]:
         # the only evidence of *why* the baseline failed, and is otherwise lost.
         "stegotext": None,
         "rejected_stegotext": last_rejected_stegotext,
-        "decode_ok": None,
+        "decode_ok": decode_ok,
+        "recovery_channel": (
+            "token_assisted" if sample.use_token_assisted_reveal and stego_token_ids is not None else "text_only"
+        ) if sample.do_reveal_check else "not_checked",
+        "recovery_side_information": (
+            ["payload_bits_len"]
+            + (["context_seed", "effective_prompt_hash", "stego_token_ids"]
+               if sample.use_token_assisted_reveal and stego_token_ids is not None else [])
+        ) if sample.do_reveal_check else ["payload_bits_len"],
         "ppl": None,
         "params_used": None,
         "latency_ms": 0,

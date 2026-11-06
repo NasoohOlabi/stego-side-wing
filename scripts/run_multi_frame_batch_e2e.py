@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from datetime import UTC, datetime
@@ -24,6 +25,10 @@ if str(_SRC) not in sys.path:
 
 from loguru import logger  # noqa: E402
 
+from infrastructure.config import (  # noqa: E402
+    get_workflow_context_sampler,
+    get_workflow_encoding_settings,
+)
 from infrastructure.json_logging import configure_api_logging  # noqa: E402
 from infrastructure.process_tracking import append_current_pid_to_log  # noqa: E402
 from workflows.pipelines.receiver import ReceiverPipeline  # noqa: E402
@@ -33,8 +38,12 @@ from workflows.utils.comment_context import (  # noqa: E402
     index_comment_tree,
     normalize_thing_id,
 )
+from workflows.utils.oppression_codec import OPPRESSION_DEPTH  # noqa: E402
 from workflows.utils.protocol_utils import stable_hash  # noqa: E402
-from workflows.utils.stego_codec import selection_channel_capacity_report  # noqa: E402
+from workflows.utils.stego_codec import (  # noqa: E402
+    build_shared_payload_dictionary,
+    selection_channel_capacity_report,
+)
 
 _LOG = logger.bind(component="MultiFrameBatchE2E")
 
@@ -48,6 +57,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--max-frames-per-post", type=int, default=3)
     parser.add_argument("--max-retries", type=int, default=1)
     parser.add_argument("--payload", default=None)
+    parser.add_argument(
+        "--payload-source",
+        choices=("generated", "dictionary"),
+        default="generated",
+        help="Dictionary mode uses exact source excerpts to exercise pointer compression.",
+    )
     parser.add_argument(
         "--payload-bytes",
         type=int,
@@ -84,10 +99,18 @@ def _batch_capacity_bits(batch: list[dict[str, Any]], max_frames_per_post: int) 
     return total
 
 
-def _sample_payload(batch: list[dict[str, Any]], sample_index: int, args: argparse.Namespace) -> str:
+def _sample_payload(
+    batch: list[dict[str, Any]], sample_index: int, args: argparse.Namespace
+) -> str:
     """Build a payload that fits the batch, since the planner needs the whole payload to fit."""
     if args.payload:
         return args.payload
+    if getattr(args, "payload_source", "generated") == "dictionary":
+        dictionary = build_shared_payload_dictionary(batch)
+        if not dictionary:
+            raise ValueError("Dictionary payloads require non-empty shared source text")
+        text = next((text for text in dictionary if len(text) >= 30), dictionary[0])
+        return "".join(re.findall(r"\w+|\s+|[^\w\s]", text)[:OPPRESSION_DEPTH])
     if args.payload_bytes > 0:
         size = args.payload_bytes
     else:
@@ -157,11 +180,15 @@ def _comment_embedding_for_frame(
 
 
 def _frame_output_rows(
-    frame: dict[str, Any], post: dict[str, Any], payload: str, frame_bits: int
+    frame: dict[str, Any],
+    post: dict[str, Any],
+    payload: str,
+    frame_bits: int,
+    compression: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Shape one frame like the single-frame output-results contract."""
     embedding: dict[str, Any] = {
-        "compression": {"payload": payload},
+        "compression": compression or {"payload": payload},
         "commentEmbedding": _comment_embedding_for_frame(frame, post, frame_bits),
         "multiFrame": {
             "parentId": frame.get("parent_id"),
@@ -205,7 +232,8 @@ def _write_frames(
         if post is None:
             continue
         bits = _frame_bit_width(frame)
-        rows = _frame_output_rows(frame, post, payload, bits)
+        compression = encoded.get("prepared_payload", {}).get("compression")
+        rows = _frame_output_rows(frame, post, payload, bits, compression)
         name = f"{frame.get('post_id')}_mf_{sample_index:04d}_{frame_index}.json"
         path = output_dir / name
         path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -259,6 +287,7 @@ def _run_sample(
         max_frames_per_post=args.max_frames_per_post,
         max_retries=args.max_retries,
     )
+    _save_sample_inputs(encoded, output_dir.parent, sample_index)
     record: dict[str, Any] = {
         "sample_index": sample_index,
         "post_ids": [post.get("id") for post in batch],
@@ -267,6 +296,7 @@ def _run_sample(
         "frame_count": encoded.get("frame_count"),
         "elapsed_ms": int((time.perf_counter() - started) * 1000),
         "recovery_meta": encoded.get("recovery_meta"),
+        "compression": encoded.get("prepared_payload", {}).get("compression"),
         "entries": [],
         "decode": None,
     }
@@ -275,7 +305,29 @@ def _run_sample(
     record["entries"] = _write_frames(encoded, batch, payload, output_dir, sample_index)
     if not args.skip_receiver_decode:
         record["decode"] = _decode_check(receiver, encoded, payload)
+        record["succeeded"] = bool(
+            record["decode"]["succeeded"] and record["decode"]["payload_match"]
+        )
+        if not record["succeeded"]:
+            record["error"] = record["decode"].get("error") or "Receiver payload mismatch"
     return record
+
+
+def _save_sample_inputs(encoded: dict[str, Any], run_dir: Path, sample_index: int) -> None:
+    """Keep public receiver inputs separate from the sender's compression metadata."""
+    public = {
+        key: encoded.get(key)
+        for key in (
+            "posts",
+            "sender_user_id",
+            "ordered_frame_refs",
+            "payload_transform",
+        )
+    }
+    for directory, payload in (("public", public), ("sender_private", encoded)):
+        target = run_dir / directory / f"sample_{sample_index:04d}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _resolve_run_dir(raw: str | None) -> Path:
@@ -312,6 +364,8 @@ def main() -> int:
             _LOG.opt(exception=True).error("sample_failed", sample_index=sample_index)
             record = {"sample_index": sample_index, "succeeded": False, "error": str(exc)}
         records.append(record)
+        with (run_dir / "records.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
         _LOG.info(
             "sample_complete",
             sample_index=sample_index,
@@ -325,14 +379,26 @@ def main() -> int:
     summary = {
         "run_dir": str(run_dir.resolve()),
         "angles_dir": str(angles_dir.resolve()),
-        "sampler": "context_weighted_v2",
+        "sampler": get_workflow_context_sampler(),
+        "settings": get_workflow_encoding_settings(),
         "encode_path": "encode_payload_frames",
+        "payload_source": args.payload_source,
         "samples_requested": args.samples,
         "samples_succeeded": sum(1 for r in records if r.get("succeeded")),
         "samples_failed": sum(1 for r in records if not r.get("succeeded")),
         "frames_total": len(entries),
         "records": records,
         "entries": entries,
+    }
+    compressions = [record["compression"] for record in records if record.get("compression")]
+    summary["compression_totals"] = {
+        "raw_bits": sum(item["originalLength"] for item in compressions),
+        "legacy_pointer_bits": sum(item["legacyCompressedLength"] for item in compressions),
+        "encoded_bits": sum(item["compressedLength"] for item in compressions),
+        "pointer_savings_bits": sum(item["pointerSavingsBits"] for item in compressions),
+        "oppression_samples": sum(
+            item.get("codec") == "oppression_node_v1" for item in compressions
+        ),
     }
     (run_dir / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"

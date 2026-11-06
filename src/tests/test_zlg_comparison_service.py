@@ -80,6 +80,8 @@ def test_run_comparison_success_with_reveal(monkeypatch) -> None:
                     "stegotext": "stego text",
                     "payload_bytes": 5,
                     "payload_bits": 40,
+                    "used_bits": 48,
+                    "stego_token_ids": [1, 2, 3],
                     "is_truncated": False,
                     "ppl": 12.5,
                     "params_used": {"mode": "huffman"},
@@ -101,12 +103,17 @@ def test_run_comparison_success_with_reveal(monkeypatch) -> None:
     assert result["payload_bytes_target"] == 5
     assert result["payload_bytes_actual"] == 5
     assert result["decode_ok"] is True
+    assert result["recovery_channel"] == "token_assisted"
+    assert result["recovery_side_information"] == [
+        "payload_bits_len", "context_seed", "effective_prompt_hash", "stego_token_ids"
+    ]
     hide_body = calls[0]["json"]
     assert hide_body["complete_sent"] is True
     reveal_body = calls[1]["json"]
     # Per docs/stego_api_agent_guide.md: without payload_bits_len the server falls back to a
     # legacy 16-bit-header framed decode, which misreads headerless stegotext.
     assert reveal_body["payload_bits_len"] == 40
+    assert reveal_body["stego_token_ids"] == [1, 2, 3]
 
 
 def test_run_comparison_retries_and_fails_on_size_mismatch(monkeypatch) -> None:

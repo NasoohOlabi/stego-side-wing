@@ -87,3 +87,26 @@ def test_find_best_match_returns_highest_score(fake_semantic_runtime):
     assert result["best_match"] == "this is longer"
     assert result["index"] == 1
     assert isinstance(result["score"], float)
+
+
+def test_embedding_caches_evict_oldest_entries(fake_semantic_runtime, monkeypatch):
+    semantic_service._single_text_embedding_cache.clear()
+    semantic_service._list_embedding_cache.clear()
+    monkeypatch.setattr(semantic_service, "_MAX_SINGLE_TEXT_EMBEDDINGS", 2)
+    monkeypatch.setattr(semantic_service, "_MAX_LIST_EMBEDDINGS", 2)
+    model = semantic_service.get_semantic_model()
+
+    first = semantic_service._encode_single_cached(model, "one")
+    semantic_service._encode_single_cached(model, "two")
+    semantic_service._encode_single_cached(model, "three")
+
+    assert "one" not in semantic_service._single_text_embedding_cache
+    assert semantic_service._encode_single_cached(model, "three") == "emb:three"
+    assert first == "emb:one"
+
+    semantic_service._encode_list_cached(model, ["a"])
+    semantic_service._encode_list_cached(model, ["b"])
+    semantic_service._encode_list_cached(model, ["c"])
+
+    assert ("a",) not in semantic_service._list_embedding_cache
+    assert ("c",) in semantic_service._list_embedding_cache

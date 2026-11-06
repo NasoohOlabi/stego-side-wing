@@ -13,8 +13,8 @@ from loguru import logger
 
 from infrastructure.config import (
     get_workflow_decode_llm_max_tries,
+    get_workflow_decode_llm_temperature,
     get_workflow_decode_semantic_top_n,
-    get_workflow_stego_llm_temperature,
     resolve_workflow_llm_provider_and_model,
 )
 from workflows.adapters.backend_api import BackendAPIAdapter
@@ -295,7 +295,12 @@ class DecodePipeline:
 
             top_candidates: list[dict[str, Any]] = []
             unmapped_semantic = 0
-            for rank, result in enumerate(results[:semantic_top_n], start=1):
+            duplicate_semantic = 0
+            mapped_indices: set[int] = set()
+            for rank, result in enumerate(results[:semantic_pool_n], start=1):
+                if not isinstance(result, dict):
+                    unmapped_semantic += 1
+                    continue
                 obj = result.get("object", {})
                 if not isinstance(obj, dict):
                     unmapped_semantic += 1
@@ -304,6 +309,10 @@ class DecodePipeline:
                 if mapped_idx is None:
                     unmapped_semantic += 1
                     continue
+                if mapped_idx in mapped_indices:
+                    duplicate_semantic += 1
+                    continue
+                mapped_indices.add(mapped_idx)
                 top_candidates.append(
                     {
                         "rank": rank,
@@ -356,6 +365,7 @@ class DecodePipeline:
                 semantic_pool_n=semantic_pool_n,
                 top_candidates_count=len(top_candidates),
                 unmapped_semantic_count=unmapped_semantic,
+                duplicate_semantic_count=duplicate_semantic,
                 labeled_for_prompt_count=len(labeled),
                 allowed_indices=allowed_sorted,
                 top1_index=top_candidates[0]["index"],
@@ -396,7 +406,7 @@ class DecodePipeline:
                         system_message=system_message,
                         model=model,
                         provider=provider,
-                        temperature=get_workflow_stego_llm_temperature(),
+                        temperature=get_workflow_decode_llm_temperature(),
                     )
                     break
                 except Exception as exc:
@@ -447,7 +457,11 @@ class DecodePipeline:
                     response_chars=len(response or ""),
                 )
 
-            picked, how = _extract_decode_index(response, allowed_indices, top_candidates)
+            picked, how = _extract_decode_index(
+                stripped_for_parse,
+                allowed_indices,
+                top_candidates,
+            )
             if strict_mode:
                 if picked is None:
                     self._log.warning(

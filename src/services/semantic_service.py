@@ -1,14 +1,20 @@
 """Semantic search and similarity services."""
 
 import logging
+from collections import OrderedDict
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 # Global model instance for sentence transformers (lazy-loaded)
 _semantic_model = None
-_single_text_embedding_cache: dict[str, Any] = {}
-_list_embedding_cache: dict[tuple[str, ...], Any] = {}
+# Distinct texts and ordered lists are cached without a measured OOM, but the
+# maps previously grew for the life of the process. Caps evict the oldest
+# entries; a miss recomputes the same embedding.
+_MAX_SINGLE_TEXT_EMBEDDINGS = 512
+_MAX_LIST_EMBEDDINGS = 128
+_single_text_embedding_cache: OrderedDict[str, Any] = OrderedDict()
+_list_embedding_cache: OrderedDict[tuple[str, ...], Any] = OrderedDict()
 
 
 def get_semantic_model():
@@ -219,22 +225,37 @@ def find_best_match(needle: object, haystack: object) -> dict[str, Any]:
     }
 
 
+def _cache_get(cache: OrderedDict[Any, Any], key: Any) -> Any | None:
+    if key not in cache:
+        return None
+    cache.move_to_end(key)
+    return cache[key]
+
+
+def _cache_put(cache: OrderedDict[Any, Any], key: Any, value: Any, limit: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    bounded = max(1, limit)
+    while len(cache) > bounded:
+        cache.popitem(last=False)
+
+
 def _encode_single_cached(model: Any, text: str) -> Any:
     """Encode one string and reuse embedding across repeated calls."""
-    cached = _single_text_embedding_cache.get(text)
+    cached = _cache_get(_single_text_embedding_cache, text)
     if cached is not None:
         return cached
     embedding = model.encode(text, convert_to_tensor=True)
-    _single_text_embedding_cache[text] = embedding
+    _cache_put(_single_text_embedding_cache, text, embedding, _MAX_SINGLE_TEXT_EMBEDDINGS)
     return embedding
 
 
 def _encode_list_cached(model: Any, texts: list[str]) -> Any:
     """Encode list of strings and cache by exact ordered tuple."""
     key = tuple(texts)
-    cached = _list_embedding_cache.get(key)
+    cached = _cache_get(_list_embedding_cache, key)
     if cached is not None:
         return cached
     embeddings = model.encode(texts, convert_to_tensor=True)
-    _list_embedding_cache[key] = embeddings
+    _cache_put(_list_embedding_cache, key, embeddings, _MAX_LIST_EMBEDDINGS)
     return embeddings

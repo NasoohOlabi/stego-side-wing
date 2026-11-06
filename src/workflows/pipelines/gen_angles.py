@@ -17,6 +17,7 @@ from infrastructure.config import (
     get_workflow_context_global_fallback,
     get_workflow_context_include_children,
     get_workflow_context_max_ancestors,
+    get_workflow_context_reply_chain_only,
     get_workflow_context_research_weight,
     get_workflow_context_sampler,
     get_workflow_dictionary_max_comments,
@@ -405,6 +406,7 @@ class GenAnglesPipeline:
                 max_ancestors=get_workflow_context_max_ancestors(),
                 include_children=get_workflow_context_include_children(),
                 global_fallback=get_workflow_context_global_fallback(),
+                reply_chain_only=get_workflow_context_reply_chain_only(),
             )
             return build_context_dictionary_bundle(post, selected_parent_id, config)
         return build_post_text_dictionary_bundle(post, apply_capacity_profile=True)

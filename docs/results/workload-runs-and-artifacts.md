@@ -103,6 +103,57 @@ Example:
 uv run python scripts/run_multi_frame_stego_e2e.py --mode synthetic --max-frames-per-post 3
 ```
 
+## Independent recovery pilot
+
+### Exact OPPRESSION pointer smoke batch
+
+`compress_payload` now compares exact trie-node pointers with the existing character
+span codec and raw UTF-8, choosing the shortest complete stream. Old character-pointer
+artifacts remain readable. The plain multi-frame path builds one sorted, deduplicated
+dictionary from the frozen source posts. The receiver removes sender comments and
+rebuilds the same dictionary before decoding. Both endpoints must use identical source
+snapshots and capacity settings; pointer IDs do not carry the source text.
+
+The implementation adapts the sliding-window trie/node-ID algorithm from
+[OPPRESSION](https://github.com/Stego-Punk-Lab/OPPRESSION/blob/26a68a54ad84a6ae929510cb06a922fb8b5dbe4a/Tree_Node/node_id_tree.py).
+It preserves case, punctuation, whitespace, digits, and Unicode. It never drops missing
+words. Exact word, whitespace, and punctuation tokens form deterministic tries of depth
+16, capped at 100,000 nodes. Misses use length-prefixed UTF-8 literal bytes. Node IDs are
+packed to the required bit width rather than rounded to whole bytes. The old format's
+impossible document index `D` reserves a version escape, so historical streams retain
+their original interpretation.
+
+Example, using a new run directory and an isolated copy of 25 prepared posts:
+
+```powershell
+$env:WORKFLOW_PAYLOAD_TRANSFORM = 'plain'
+$env:WORKFLOW_CONTEXT_SAMPLER = 'post_level_v1'
+uv run python scripts/run_multi_frame_batch_e2e.py `
+  --angles-dir <frozen-input-angles> --samples 25 --run-dir <new-run-dir> `
+  --max-frames-per-post 12 --max-retries 6 --payload-source dictionary
+```
+
+`--payload-source dictionary` uses exact excerpts from the shared corpus to exercise
+pointer compression. This is a codec smoke test, not a compression estimate for arbitrary
+messages or a naturalness comparison. The existing default generated payload mode remains
+available. Secure transformed payloads retain their existing empty-dictionary multi-frame
+path.
+
+The batch saves full compression metadata, legacy pointer bit counts and savings,
+per-frame outputs, incremental `records.jsonl`, `summary.json`, public receiver inputs
+under `public/`, and sender-only traces under `sender_private/`. A sample counts as
+successful only when generation and the enabled independent receiver check both succeed
+with the exact original payload. Failed attempts remain in the records.
+
+- Command: `uv run python scripts/run_independent_recovery_pilot.py --probe-zlg`
+- Offline lossless multi-frame cases: non-power-of-two codebooks, nested replies, several payload sizes, multiple frames, and damaged text, parent, order, and codebook inputs.
+- Receiver input is the shared snapshot, shared codebook, and caller-supplied `ordered_frame_refs`. Sender audit fields stay under `sender_private/`.
+- The classifier is exact tangent match. It is not the production LLM decoder, and it is not a claim of payload-recovery advantage.
+- `--probe-zlg` records a visible-text ZLG reveal only when `http://127.0.0.1:9000/health` is already up.
+- Writes `manifest.json`, `report.json`, `public/`, and `sender_private/` under `metrics/independent_recovery_pilots/<signature>/`.
+
+The historical expanded generation log at `metrics/zlg_comparison_runs/zlg_lucid_fresh_6x_20260815/results.jsonl` keeps its original rows. `scripts/write_expanded_log_manifest.py` writes `expanded_log_manifest.json` beside it (SHA-256, byte length, object-line count) and refuses to replace a different manifest.
+
 ## Storage map
 
 - `metrics/e2e_runs/` - sample runs, profile summaries, and per-run summaries.

@@ -38,6 +38,7 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9']+")
 LEXICAL_QUALITY_INDEX_VERSION = "lexical_quality_v2"
 MATTR_WINDOW = 10
 TANGENT_DB_QUALITY_SUMMARY_VERSION = "tangent_db_quality_summary_v1"
+EVIDENCE_SCHEMA_VERSION = "zlg_method_comparison_dataset_v2"
 
 
 def _read_json(path: Path) -> Any:
@@ -234,6 +235,62 @@ def _zlg_capacity_fields(row: dict[str, Any]) -> dict[str, int]:
         "payload_bits_encoded": useful_bits,
         "protocol_overhead_bits": overhead_bits,
         "total_embedded_bits": total_bits,
+    }
+
+
+def _selection_evidence_fields(
+    *, recoverable_capacity_bits: int, physical_selection_width_bits: int | None,
+    receiver_success: bool,
+) -> dict[str, Any]:
+    """Separate a theoretical selection budget from historical audit recovery."""
+    return {
+        "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+        "offered_selection_budget_bits": max(0, recoverable_capacity_bits),
+        "actual_transmitted_physical_bits": None,
+        "physical_selection_width_bits": (
+            max(0, physical_selection_width_bits)
+            if physical_selection_width_bits is not None
+            else None
+        ),
+        "independently_verified_payload_bits": 0,
+        "recovery_channel": "audit_assisted" if receiver_success else "none",
+        "recovery_side_information": ["audit_assisted_compressed_full"] if receiver_success else [],
+        "verified_payload_bit_source": "none",
+    }
+
+
+def _apply_selection_evidence_fields(
+    row: dict[str, Any], *, recoverable_capacity_bits: int,
+    physical_selection_width_bits: int | None,
+    receiver_success: bool,
+) -> None:
+    fields = _selection_evidence_fields(
+        recoverable_capacity_bits=recoverable_capacity_bits,
+        physical_selection_width_bits=physical_selection_width_bits,
+        receiver_success=receiver_success,
+    )
+    # A refresh can enrich a legacy row, but must not silently relabel its schema.
+    fields.pop("evidence_schema_version")
+    fields["evidence_accounting_projection_version"] = EVIDENCE_SCHEMA_VERSION
+    fields["legacy_source_schema"] = row.get("evidence_schema_version", "unversioned_legacy")
+    row.update(fields)
+
+
+def _zlg_evidence_fields(row: dict[str, Any]) -> dict[str, Any]:
+    verified = bool(row.get("decode_ok"))
+    transmitted_bits = max(0, int(row.get("actual_transmitted_physical_bits") or row.get("encoded_bits") or row.get("total_embedded_bits") or 0))
+    verified_bits = max(0, int(row.get("payload_bytes_actual") or 0) * 8) if verified else 0
+    return {
+        "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+        "offered_selection_budget_bits": None,
+        "actual_transmitted_physical_bits": transmitted_bits,
+        "independently_verified_payload_bits": verified_bits,
+        "recovery_channel": str(row.get("recovery_channel") or "token_assisted"),
+        "recovery_status": "verified" if verified else "failed",
+        "recovery_side_information": row.get("recovery_side_information") or [
+            "stego_token_ids", "payload_bits_len", "context_seed", "effective_prompt_hash"
+        ],
+        "verified_payload_bit_source": "hide_reveal_exact_payload_match" if verified else "none",
     }
 
 
@@ -453,14 +510,18 @@ def _refresh_recoverable_capacity(rows: list[dict[str, Any]]) -> int:
         recoverable_bits = int(report.get("recoverable_capacity_bits") or 0)
         if recoverable_bits <= 0:
             continue
-        row["physical_selection_bits"] = int(
-            row.get("physical_selection_bits") or row.get("selection_bits") or 0
+        raw_physical_bits = row.get("physical_selection_bits")
+        physical_bits = (
+            int(raw_physical_bits)
+            if isinstance(raw_physical_bits, (int, float))
+            else None
         )
-        row["selection_bits"] = recoverable_bits
-        row["embedded_bits"] = recoverable_bits
-        row["payload_bits_encoded"] = recoverable_bits
-        row["total_embedded_bits"] = recoverable_bits
-        row["payload_bytes_encoded"] = recoverable_bits / 8.0
+        _apply_selection_evidence_fields(
+            row,
+            recoverable_capacity_bits=recoverable_bits,
+            physical_selection_width_bits=physical_bits,
+            receiver_success=bool(row.get("decode_ok")),
+        )
         row["selection_capacity_report"] = report
         updated += 1
     return updated
@@ -909,6 +970,15 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
                 "physical_selection_bits": int(capacity_metrics.get("selection_bits") or 0),
                 "selection_capacity_report": capacity_report,
                 "decode_ok": bool((source_entry.get("sample_metrics") or {}).get("receiver_success")),
+                **_selection_evidence_fields(
+                    recoverable_capacity_bits=pure_channel_bits,
+                    physical_selection_width_bits=(
+                        int(capacity_metrics["physical_selection_bits"])
+                        if isinstance(capacity_metrics.get("physical_selection_bits"), (int, float))
+                        else None
+                    ),
+                    receiver_success=bool((source_entry.get("sample_metrics") or {}).get("receiver_success")),
+                ),
                 # Was hardcoded True while ZLG carried the server's own gate
                 # verdict, so the two methods were never judged by one standard.
                 **_shared_gate_fields(our_text),
@@ -958,6 +1028,7 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
                 "embedded_bits": zlg_capacity["total_embedded_bits"],
                 **zlg_capacity,
                 "decode_ok": bool(zlg.get("decode_ok")),
+                **_zlg_evidence_fields(zlg),
                 # The server's own verdict is retained for provenance, but the
                 # comparable number is the shared gate both methods now face.
                 "server_quality_passed": bool(zlg.get("quality_passed")),
@@ -967,7 +1038,11 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
                 "payload_bytes_encoded": int(zlg.get("payload_bytes_actual") or 0),
                 "partial": bool(zlg.get("partial")),
                 "api_ppl": zlg.get("ppl"),
-                "recovery_source": "pure_channel_hide_reveal_verified",
+                "recovery_source": (
+                    f"{_zlg_evidence_fields(zlg)['recovery_channel']}_hide_reveal_verified"
+                    if bool(zlg.get("decode_ok"))
+                    else f"{_zlg_evidence_fields(zlg)['recovery_channel']}_reveal_failed"
+                ),
                 "source_output_file": str(source_file),
                 "reference_text": reference_text,
                 "thread_context": thread_context,
@@ -1006,6 +1081,16 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
     )
     summary = {
         "zlg_run_dir": str(zlg_run_dir),
+        "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+        "legacy_capacity_aliases_note": (
+            "payload_bits_encoded, total_embedded_bits, embedded_bits, selection_bits, "
+            "physical_selection_bits, and payload_bytes_encoded are retained for existing consumers "
+            "and preserve historical "
+            "v1 meanings; they are ambiguous accounting aliases. Use offered_selection_budget_bits, "
+            "actual_transmitted_physical_bits, physical_selection_width_bits, and "
+            "independently_verified_payload_bits for v2. For historical selection rows, the "
+            "actual transmitted physical bit count is unavailable; width is only a bound."
+        ),
         "rows": len(rows),
         "paired_posts": len({(r["post_id"], r["sample_index"]) for r in rows}) if rows else 0,
         "skip_model_metrics": bool(args.skip_model_metrics),
@@ -1023,10 +1108,10 @@ def build_dataset(args: argparse.Namespace) -> dict[str, Any]:
         "tangent_db_quality": _tangent_db_quality_summary(rows),
         "rows_jsonl": str(rows_path),
         "capacity_fields_note": (
-            "our_method capacity fields use the sum of floor(log2(choice_count)) for the "
-            "comment and angle selections, excluding modulo-alias states that are not uniquely "
-            "decodable. ZLG capacity is hide/reveal verified but its displayed conditional mean "
-            "includes successful hides only; zlg_attempt_reliability reports failures as zero. "
+            "offered_selection_budget_bits is the sum of floor(log2(choice_count)) for the "
+            "comment and angle choices. Historical our_method rows are audit-assisted and have "
+            "zero independently verified payload bits. ZLG rows use a token-assisted reveal "
+            "lane; independently_verified_payload_bits is zero on decode failure. "
             "Capacity is resolved from the sender's output-results post snapshot (which carries "
             "angles), not the pre-angle dataset snapshot -- see docs/reports/"
             "zlg-sample-audit-2026-07-27.md for the historical under-count this fixes."
@@ -1087,6 +1172,12 @@ def main() -> int:
         diversity = _assert_diversity(rows, minimum_ratio=args.minimum_diversity_ratio)
         summary_path = dataset_dir / "summary.json"
         summary = _read_json(summary_path)
+        summary["evidence_schema_version"] = EVIDENCE_SCHEMA_VERSION
+        summary["rows_schema_note"] = (
+            "Statistics-only refresh preserves existing row keys and original schema. Added "
+            "evidence_accounting_projection_version fields are explicitly marked projections "
+            "from legacy rows, not a rebuild or new experiment."
+        )
         summary["methods"] = _summary(rows)
         summary["methods_clustered_by_post"] = _clustered_method_summary(rows)
         zlg_rows = _load_jsonl(Path(args.zlg_run_dir).resolve() / "results.jsonl")
@@ -1096,13 +1187,14 @@ def main() -> int:
         summary["lexical_quality_rows_updated"] = lexical_rows_updated
         summary["lexical_quality_index"] = _lexical_quality_metadata()
         summary["capacity_fields_note"] = (
-            "our_method capacity fields use the sum of floor(log2(choice_count)) for the "
-            "comment and angle selections, excluding modulo-alias states that are not uniquely "
-            "decodable. ZLG capacity is hide/reveal verified but its displayed conditional mean "
-            "includes successful hides only; zlg_attempt_reliability reports failures as zero. "
-            "Capacity is resolved from the sender's output-results post snapshot (which carries "
-            "angles), not the pre-angle dataset snapshot -- see docs/reports/"
-            "zlg-sample-audit-2026-07-27.md for the historical under-count this fixes."
+            "offered_selection_budget_bits is the sum of floor(log2(choice_count)) for the "
+            "comment and angle choices. Existing row aliases retain their legacy meanings; the "
+            "new evidence_accounting_projection_version fields add a clearly marked projection. "
+            "Historical our_method rows are audit-assisted and have zero independently verified "
+            "payload bits. ZLG rows identify the reveal channel and count verified payload bits "
+            "only on exact recovery. Capacity is resolved from the sender's output-results post "
+            "snapshot (which carries angles), not the pre-angle dataset snapshot -- see "
+            "docs/reports/zlg-sample-audit-2026-07-27.md."
         )
         summary["row_level_descriptive_statistics"] = _row_level_paired_stats(rows)
         summary["paired_statistics"] = _clustered_paired_stats(rows)

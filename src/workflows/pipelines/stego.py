@@ -74,12 +74,13 @@ from workflows.utils.stego_codec import (
     build_dictionary as codec_build_dictionary,
 )
 from workflows.utils.stego_codec import (
-    compress_payload as codec_compress_payload,
-)
-from workflows.utils.stego_codec import (
+    build_shared_payload_dictionary,
     flatten_comments,
     from_binary_utf8,
     protect_payload,
+)
+from workflows.utils.stego_codec import (
+    compress_payload as codec_compress_payload,
 )
 from workflows.utils.workflow_llm_prompts import get_prompts, stego_encode_prompts_for_style
 
@@ -314,14 +315,19 @@ class StegoPipeline:
     def _compress_payload(self, payload: str, dictionary: list[str]) -> dict[str, Any]:
         return codec_compress_payload(payload, dictionary)
 
-    def _prepare_multi_frame_payload_bits(self, payload: str) -> dict[str, Any]:
+    def _prepare_multi_frame_payload_bits(
+        self, payload: str, posts: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
         payload_transform = get_workflow_payload_transform()
         protected_payload = protect_payload(
             payload,
             transform=payload_transform,
             secret=get_workflow_encoding_secret(),
         )
-        compressed = self._compress_payload(protected_payload, [])
+        dictionary = (
+            build_shared_payload_dictionary(posts or []) if payload_transform == "plain" else []
+        )
+        compressed = self._compress_payload(protected_payload, dictionary)
         compressed_bits = compressed.get("compressed", "")
         if not isinstance(compressed_bits, str) or set(compressed_bits) - {"0", "1"}:
             raise RuntimeError("Prepared multi-frame payload bits are invalid")
@@ -330,6 +336,7 @@ class StegoPipeline:
             "protected_payload": protected_payload,
             "compression": compressed,
             "payload_bits": compressed_bits,
+            "dictionary_hash": stable_hash(dictionary) if dictionary else None,
         }
 
     def plan_payload_frames(
@@ -338,7 +345,7 @@ class StegoPipeline:
         posts: list[dict[str, Any]],
         max_frames_per_post: int = 3,
     ) -> dict[str, Any]:
-        prepared = self._prepare_multi_frame_payload_bits(payload)
+        prepared = self._prepare_multi_frame_payload_bits(payload, posts)
         if get_workflow_context_sampler() != "context_weighted_v2":
             return _plan_payload_frames(payload, prepared, posts, max_frames_per_post)
         cache: dict[tuple[str, str | None], dict[str, Any]] = {}
@@ -613,6 +620,8 @@ class StegoPipeline:
             "model": model,
             "llm_wall_ms": llm_wall_ms,
             "llm_adapter_reported_ms": llm_adapter_ms,
+            "prompt_tokens": meta.get("prompt_tokens"),
+            "completion_tokens": meta.get("completion_tokens"),
         }
         text = response.strip()
         _stego_log_bind("llm", llm_stage="raw").info("{}", text)
@@ -828,14 +837,11 @@ class StegoPipeline:
                     chain_lines.append(f"{name}: {body}")
         raw_intent = sample.get("lucid_intent")
         intent = raw_intent if isinstance(raw_intent, dict) else {}
-        angle_goal = (
-            " / ".join(
-                str(intent.get(key) or "").strip()
-                for key in ("subject", "relation", "thread_cue")
-                if str(intent.get(key) or "").strip()
-            )
-            or str(sample.get("tangent") or "")
-        )
+        angle_goal = " / ".join(
+            str(intent.get(key) or "").strip()
+            for key in ("subject", "relation", "thread_cue")
+            if str(intent.get(key) or "").strip()
+        ) or str(sample.get("tangent") or "")
         prompts = get_prompts().lucid_revision
         user_prompt = prompts.user_template.format(
             failure_feedback=failure_feedback or "decode or quality gate failed",
@@ -873,6 +879,8 @@ class StegoPipeline:
                     "model": model,
                     "llm_wall_ms": llm_wall_ms,
                     "llm_adapter_reported_ms": llm_adapter_ms,
+                    "prompt_tokens": meta.get("prompt_tokens"),
+                    "completion_tokens": meta.get("completion_tokens"),
                     "ok": True,
                 }
             )

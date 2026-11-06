@@ -544,6 +544,13 @@ class LLMAdapter:
         thinking, response = _split_thinking_and_answer(assistant_response_raw)
         truncation_suspected = finish_reason == "length"
         call_meta = dict(getattr(self, "last_call_metadata", {}))
+        self.last_call_metadata.update(
+            {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "finish_reason": finish_reason,
+            }
+        )
         record: dict[str, Any] = {
             "timestamp": datetime.now(UTC).isoformat(),
             "scope": "workflows",

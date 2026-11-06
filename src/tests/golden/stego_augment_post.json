@@ -92,11 +92,14 @@
     "targetType": "comment"
   },
   "compression": {
+    "codec": "character_span_v1",
     "compressed": "100000011101101101011001010110010101110100001000000110000101110100101000101100001010000010110111010101110011011101010110000101101100001000000111000001101100011000010110001101100101",
     "compressedLength": 180,
+    "legacyCompressedLength": 180,
     "method": "dictionary",
     "originalLength": 184,
     "payload": "meet at the usual place",
+    "pointerSavingsBits": 0,
     "ratio": 0.9782608695652174,
     "references": [
       {

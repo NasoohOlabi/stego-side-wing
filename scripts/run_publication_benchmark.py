@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -24,6 +25,12 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from infrastructure.config import (  # noqa: E402
+    get_lm_studio_url,
+    get_workflow_encoding_settings,
+    get_workflow_llm_backend,
+    resolve_workflow_llm_provider_and_model,
+)
 from services.zlg_comparison_service import (  # noqa: E402
     ComparisonInput,
     append_jsonl,
@@ -40,6 +47,18 @@ from workflows.utils.stego_codec import (  # noqa: E402
 
 LOG = logger.bind(component="PublicationBenchmark")
 METHODS = ("our_method", "official_zgls")
+
+
+def _without_secrets(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _without_secrets(item)
+            for key, item in value.items()
+            if not any(term in str(key).lower() for term in ("secret", "api_key", "token", "password", "authorization"))
+        }
+    if isinstance(value, list):
+        return [_without_secrets(item) for item in value]
+    return value
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -99,7 +118,7 @@ def _zlg_server_identity(server_url: str, declared_server_version: str = "") -> 
         }
     response = requests.get(f"{server_url.rstrip('/')}/health", timeout=30)
     response.raise_for_status()
-    identity = response.json()
+    identity = _without_secrets(response.json())
     if (
         not isinstance(identity, dict)
         or identity.get("status") != "ok"
@@ -120,11 +139,15 @@ def _zlg_server_identity(server_url: str, declared_server_version: str = "") -> 
 
 
 def _verify_manifest(
-    manifest: dict[str, Any], angles_dir: Path, *, allow_dirty: bool = False
+    manifest: dict[str, Any],
+    angles_dir: Path,
+    *,
+    allow_dirty: bool = False,
+    minimum_posts: int = 100,
 ) -> list[str]:
     post_ids = [str(value) for value in manifest.get("post_ids", [])]
-    if len(post_ids) < 100 or len(post_ids) != len(set(post_ids)):
-        raise ValueError("Manifest must contain at least 100 unique post IDs")
+    if len(post_ids) < minimum_posts or len(post_ids) != len(set(post_ids)):
+        raise ValueError(f"Manifest must contain at least {minimum_posts} unique post IDs")
     if manifest.get("git_commit") != _git_commit():
         raise ValueError("Manifest Git commit does not match the running code")
     if not allow_dirty and (manifest.get("git_dirty") or _git_dirty()):
@@ -135,23 +158,52 @@ def _verify_manifest(
     for post_id in post_ids:
         if _sha256(angles_dir / f"{post_id}.json") != hashes[post_id]:
             raise ValueError(f"Frozen angle artifact changed: {post_id}")
-    expected = {row["post_id"]: row for row in manifest.get("payload_assignments", [])}
-    if any(
-        expected.get(post_id, {}).get("payload_sha256")
-        != hashlib.sha256(
-            _payload(post_id, int(expected.get(post_id, {}).get("seed", -1))).encode()
-        ).hexdigest()
-        for post_id in post_ids
-    ):
-        raise ValueError("Manifest payload assignment is incomplete or inconsistent")
+    _manifest_payload_seeds(manifest, post_ids)
     return post_ids
+
+
+def _manifest_payload_seeds(manifest: dict[str, Any], post_ids: list[str]) -> dict[str, int]:
+    assignments = manifest.get("payload_assignments")
+    if not isinstance(assignments, list):
+        raise ValueError("Manifest payload assignment is incomplete or inconsistent")
+    seeds: dict[str, int] = {}
+    for assignment in assignments:
+        if not isinstance(assignment, dict):
+            raise ValueError("Manifest payload assignment is incomplete or inconsistent")
+        post_id = str(assignment.get("post_id", ""))
+        seed = assignment.get("seed")
+        if (
+            post_id not in post_ids
+            or post_id in seeds
+            or not isinstance(seed, int)
+            or isinstance(seed, bool)
+            or assignment.get("payload_sha256")
+            != hashlib.sha256(_payload(post_id, seed).encode()).hexdigest()
+        ):
+            raise ValueError("Manifest payload assignment is incomplete or inconsistent")
+        seeds[post_id] = seed
+    if set(seeds) != set(post_ids):
+        raise ValueError("Manifest payload assignment is incomplete or inconsistent")
+    return seeds
 
 
 def _payload(post_id: str, seed: int) -> str:
     return hashlib.sha256(f"{post_id}:{seed}".encode()).hexdigest()[:8]
 
 
-def _run_signature(manifest: dict[str, Any], args: argparse.Namespace) -> str:
+def _run_identity(manifest: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    backend = get_workflow_llm_backend()
+    provider, model = resolve_workflow_llm_provider_and_model("")
+    encoding_settings = get_workflow_encoding_settings()
+    encoding_secret_version = os.environ.get("WORKFLOW_ENCODING_SECRET_VERSION", "").strip() or None
+    if (
+        encoding_settings.get("has_encoding_secret")
+        and encoding_settings.get("payload_transform") in {"hmac_xor_v1", "secure_compact_v2"}
+        and not encoding_secret_version
+    ):
+        raise ValueError(
+            "Set non-secret WORKFLOW_ENCODING_SECRET_VERSION when an encoding secret is configured"
+        )
     identity = {
         "manifest": manifest,
         "comparison_mode": args.comparison_mode,
@@ -163,9 +215,37 @@ def _run_signature(manifest: dict[str, Any], args: argparse.Namespace) -> str:
         "allow_dirty": args.allow_dirty,
         "runtime_code_sha256": _runtime_code_sha256(),
         "zlg_server_identity": args.zlg_server_identity,
+        "workflow_runtime": {
+            "backend": backend,
+            "provider": provider,
+            "model": model,
+            "lm_studio_url": get_lm_studio_url() if backend == "lm_studio" else None,
+            "encoding_settings": encoding_settings,
+            "encoding_secret_version": encoding_secret_version,
+        },
     }
-    encoded = json.dumps(identity, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return identity
+
+
+def _run_signature(manifest: dict[str, Any], args: argparse.Namespace) -> str:
+    encoded = json.dumps(
+        getattr(args, "run_identity", None) or _run_identity(manifest, args),
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _write_immutable_json(path: Path, value: dict[str, Any]) -> None:
+    content = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("xb") as stream:
+            stream.write(content)
+    except FileExistsError:
+        if path.read_bytes() != content:
+            raise ValueError(f"Refusing to replace different run artifact: {path}") from None
 
 
 def _word_count(text: str) -> int:
@@ -189,14 +269,14 @@ def _our_accounting(
     encoded: dict[str, Any], recovered: bool, payload_bits_target: int
 ) -> dict[str, Any]:
     meta = encoded.get("recovery_meta") or {}
-    control = int(meta.get("control_bit_length") or 0)
+    overhead = int(meta.get("protocol_overhead_bits", meta.get("control_bit_length", 0)) or 0)
     transformed = int(meta.get("payload_bit_length") or 0)
     return {
         "payload_bits_target": payload_bits_target,
         "payload_bits_encoded": payload_bits_target if recovered else 0,
         "transformed_payload_bits": transformed,
-        "protocol_overhead_bits": control,
-        "total_embedded_bits": transformed + control,
+        "protocol_overhead_bits": overhead,
+        "total_embedded_bits": transformed + overhead,
     }
 
 
@@ -470,6 +550,7 @@ def _run_zlg(
         max_new_tokens=max(1, args.zlg_max_new_tokens),
         quality_max_words=max(1, args.max_total_words),
         quality_max_retries=max(1, args.max_retries),
+        use_token_assisted_reveal=False,
         use_capacity_probe=args.comparison_mode == "max_capacity",
     )
     if args.comparison_mode == "max_capacity":
@@ -530,7 +611,12 @@ def _load_done(path: Path, run_signature: str) -> set[tuple[str, str]]:
 def _run_tuple(
     post_id: str, method: str, post: dict[str, Any], args: argparse.Namespace
 ) -> dict[str, Any]:
-    seed = int(hashlib.sha256(post_id.encode()).hexdigest()[:8], 16)
+    payload_seeds = getattr(args, "payload_seeds", None)
+    if payload_seeds is not None and post_id not in payload_seeds:
+        raise ValueError(f"Missing validated manifest payload seed: {post_id}")
+    seed = int(payload_seeds[post_id]) if payload_seeds is not None else int(
+        hashlib.sha256(post_id.encode()).hexdigest()[:8], 16
+    )
     payload = _payload(post_id, seed)
     method_payload = payload
     started = time.perf_counter()
@@ -557,12 +643,26 @@ def _run_tuple(
         result = _failure(method, exc)
     artifact = result.pop("_receiver_artifact", None)
     artifact_path = None
+    artifact_sha256 = None
     if isinstance(artifact, dict):
         artifact_path = (
-            Path(args.run_dir).resolve() / "receiver_artifacts" / post_id / f"{method}.json"
+            Path(args.run_dir).resolve()
+            / "receiver_artifacts"
+            / args.run_signature
+            / post_id
+            / f"{method}.json"
         )
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        artifact_path.write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+        artifact_bytes = json.dumps(artifact, ensure_ascii=False).encode("utf-8")
+        artifact_sha256 = hashlib.sha256(artifact_bytes).hexdigest()
+        try:
+            with artifact_path.open("xb") as stream:
+                stream.write(artifact_bytes)
+        except FileExistsError:
+            if artifact_path.read_bytes() != artifact_bytes:
+                raise ValueError(
+                    f"Refusing to replace different receiver artifact: {artifact_path}"
+                ) from None
     return {
         "post_id": post_id,
         "method": method,
@@ -588,6 +688,7 @@ def _run_tuple(
         "attempted_at_utc": datetime.now(UTC).isoformat(),
         "latency_ms": int((time.perf_counter() - started) * 1000),
         "receiver_artifact": str(artifact_path) if artifact_path else None,
+        "receiver_artifact_sha256": artifact_sha256,
         **result,
     }
 
@@ -652,11 +753,16 @@ def _summary(rows: list[dict[str, Any]], requested_posts: int) -> dict[str, Any]
     }
 
 
-def _run_posts(post_ids: list[str], args: argparse.Namespace, results: Path) -> None:
+def _run_posts(
+    post_ids: list[str],
+    args: argparse.Namespace,
+    results: Path,
+    methods: tuple[str, ...] = METHODS,
+) -> None:
     done = _load_done(results, args.run_signature)
     for post_id in post_ids:
         post = _read_json(Path(args.angles_dir) / f"{post_id}.json")
-        for method in METHODS:
+        for method in methods:
             if (post_id, method) in done:
                 continue
             append_jsonl(results, _run_tuple(post_id, method, post, args))
@@ -666,8 +772,14 @@ def _write_summary(
     path: Path, rows: list[dict[str, Any]], count: int, run_signature: str
 ) -> dict[str, Any]:
     summary = {"run_signature": run_signature, **_summary(rows, count)}
-    path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    _write_immutable_json(path, summary)
     return summary
+
+
+def _write_final_summary(
+    path: Path, rows: list[dict[str, Any]], post_ids: list[str], run_signature: str
+) -> dict[str, Any]:
+    return _write_summary(path, rows, len(post_ids), run_signature)
 
 
 def main() -> int:
@@ -692,23 +804,54 @@ def main() -> int:
     parser.add_argument("--max-retries", type=int, default=3)
     parser.add_argument("--zlg-max-new-tokens", type=int, default=640)
     parser.add_argument("--allow-dirty", action="store_true")
+    parser.add_argument(
+        "--method-phase",
+        choices=("all", "our_method", "official_zgls"),
+        default="all",
+        help="Run lanes together or separately when GPU models cannot stay loaded together.",
+    )
+    parser.add_argument(
+        "--zlg-identity-file",
+        default="",
+        help="Locked /health identity file shared by separate method phases.",
+    )
     args = parser.parse_args()
+    if args.method_phase != "all" and args.stage != "pilot":
+        raise SystemExit("Separate method phases are supported only for --stage pilot")
+    if args.method_phase != "all" and not args.zlg_identity_file:
+        raise SystemExit("Separate method phases require --zlg-identity-file")
     manifest = _read_json(Path(args.manifest).resolve())
     post_ids = _verify_manifest(
-        manifest, Path(args.angles_dir).resolve(), allow_dirty=args.allow_dirty
+        manifest,
+        Path(args.angles_dir).resolve(),
+        allow_dirty=args.allow_dirty,
+        minimum_posts=25 if args.stage == "pilot" else 100,
     )
-    args.zlg_server_identity = _zlg_server_identity(args.zlg_server_url, args.zlg_server_version)
+    args.payload_seeds = _manifest_payload_seeds(manifest, post_ids)
+    identity_file = Path(args.zlg_identity_file).resolve() if args.zlg_identity_file else None
+    if args.method_phase == "our_method":
+        if identity_file is None or not identity_file.is_file():
+            raise SystemExit("Capture ZLG identity before starting the our_method phase")
+        args.zlg_server_identity = _read_json(identity_file)
+    else:
+        live_identity = _zlg_server_identity(args.zlg_server_url, args.zlg_server_version)
+        if identity_file is not None and identity_file.exists():
+            if _read_json(identity_file) != live_identity:
+                raise SystemExit("Live ZLG identity does not match the locked phase identity")
+        elif identity_file is not None:
+            _write_immutable_json(identity_file, live_identity)
+        args.zlg_server_identity = live_identity
+    args.run_identity = _run_identity(manifest, args)
     args.run_signature = _run_signature(manifest, args)
     run_dir = Path(args.run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "zlg_server_identity.json").write_text(
-        json.dumps(args.zlg_server_identity, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    signature_dir = run_dir / "runs" / args.run_signature
+    _write_immutable_json(signature_dir / "run_identity.json", args.run_identity)
+    _write_immutable_json(signature_dir / "zlg_server_identity.json", args.zlg_server_identity)
     results = run_dir / "attempts.jsonl"
-    pilot_ids = post_ids[:25]
+    pilot_ids = post_ids[: min(25, len(post_ids))]
     if args.stage == "full":
-        pilot_path = run_dir / "pilot_summary.json"
+        pilot_path = signature_dir / "pilot_summary.json"
         pilot = _read_json(pilot_path) if pilot_path.exists() else {}
         if pilot.get("run_signature") != args.run_signature or not pilot.get(
             "expansion_gate_passed"
@@ -717,15 +860,24 @@ def main() -> int:
                 "Full stage requires a passing pilot_summary.json in the same run directory"
             )
     if args.stage in {"pilot", "auto"}:
-        _run_posts(pilot_ids, args, results)
+        methods = METHODS if args.method_phase == "all" else (args.method_phase,)
+        _run_posts(pilot_ids, args, results, methods)
         current_rows = _rows_for_signature(_rows(results), args.run_signature)
         pilot_rows = _rows_for_posts(current_rows, pilot_ids)
-        pilot = _write_summary(run_dir / "pilot_summary.json", pilot_rows, 25, args.run_signature)
+        if args.method_phase == "our_method":
+            return 0
+        if not _summary(pilot_rows, len(pilot_ids))["complete"]:
+            return 2
+        pilot = _write_summary(
+            signature_dir / "pilot_summary.json", pilot_rows, len(pilot_ids), args.run_signature
+        )
         if args.stage == "pilot" or not pilot["expansion_gate_passed"]:
             return 0 if pilot["expansion_gate_passed"] else 2
     _run_posts(post_ids, args, results)
     current_rows = _rows_for_signature(_rows(results), args.run_signature)
-    final = _write_summary(run_dir / "summary.json", current_rows, 100, args.run_signature)
+    final = _write_final_summary(
+        signature_dir / "summary.json", current_rows, post_ids, args.run_signature
+    )
     return 0 if final["complete"] else 2
 
 

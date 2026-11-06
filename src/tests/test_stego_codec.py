@@ -181,6 +181,9 @@ def test_compact_multi_frame_stream_round_trip_and_padding_trim():
     assert parsed is not None
     assert parsed["payload_bits"] == payload_bits
     assert parsed["padding_bits"] == "000"
+    assert parsed["integrity_verified"] is True
+    assert parsed["integrity_bits"] == stream["integrity_bits"]
+    assert parsed["protocol_overhead_bits"] == len(stream["stream_bits"]) - len(payload_bits)
     assert decode_elias_gamma(encode_elias_gamma(7)) == (7, 5)
 
 
@@ -189,6 +192,26 @@ def test_compact_multi_frame_stream_rejects_wrong_count_and_nonzero_padding():
 
     assert parse_multi_frame_stream(stream, expected_frame_count=3) is None
     assert parse_multi_frame_stream(stream + "1", expected_frame_count=2) is None
+
+
+def test_compact_multi_frame_stream_rejects_payload_corruption():
+    stream = build_multi_frame_stream("101", frame_count=2)["stream_bits"]
+    changed = stream[:-33] + ("1" if stream[-33] == "0" else "0") + stream[-32:]
+
+    assert parse_multi_frame_stream(changed, expected_frame_count=2) is None
+
+
+def test_legacy_multi_frame_stream_is_parseable_but_unverified():
+    payload = "101"
+    legacy = encode_elias_gamma(2) + encode_elias_gamma(len(payload)) + payload
+
+    parsed = parse_multi_frame_stream(legacy, expected_frame_count=2)
+
+    assert parsed is not None
+    assert parsed["payload_bits"] == payload
+    assert parsed["protocol"] == "multi_frame_count_length_v1"
+    assert parsed["integrity_verified"] is False
+    assert parsed["integrity_bits"] == ""
 
 
 def test_parse_framed_payload_bits_rejects_bad_magic_and_checksum():

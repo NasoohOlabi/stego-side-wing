@@ -81,15 +81,40 @@
       "real_force_model_generation": false
     },
     {
-      "name": "sec_v2_natural_then_anchor_retry_hybrid_extract",
-      "base_profile": "security",
-      "description": "Retry-aware guided-natural prompting with hybrid extractive/model carrier selection.",
+      "name": "wren_g0",
+      "base_profile": "balanced",
+      "description": "WREN G0: natural writing recipe, no target angle.",
       "env_overrides": {
-        "WORKFLOW_PAYLOAD_TRANSFORM": "secure_compact_v2",
-        "WORKFLOW_STEGO_PROMPT_STYLE": "natural_then_anchor_retry",
-        "WORKFLOW_STEGO_GENERATION_MODE": "hybrid_extract"
+        "WORKFLOW_STEGO_PROMPT_STYLE": "wren_g0"
       },
-      "real_force_model_generation": false
+      "real_force_model_generation": true
+    },
+    {
+      "name": "wren_g1",
+      "base_profile": "balanced",
+      "description": "WREN G1: production natural instructions with payload angle (baseline).",
+      "env_overrides": {
+        "WORKFLOW_STEGO_PROMPT_STYLE": "wren_g1"
+      },
+      "real_force_model_generation": true
+    },
+    {
+      "name": "wren_g2",
+      "base_profile": "balanced",
+      "description": "WREN G2: minimal parent-reply instructions, no target angle.",
+      "env_overrides": {
+        "WORKFLOW_STEGO_PROMPT_STYLE": "wren_g2"
+      },
+      "real_force_model_generation": true
+    },
+    {
+      "name": "wren_g3",
+      "base_profile": "balanced",
+      "description": "WREN G3: minimal parent-reply instructions with payload angle.",
+      "env_overrides": {
+        "WORKFLOW_STEGO_PROMPT_STYLE": "wren_g3"
+      },
+      "real_force_model_generation": true
     }
   ]
 }

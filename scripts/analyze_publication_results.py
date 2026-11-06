@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -23,6 +24,54 @@ from services.stego_metrics_service import (  # noqa: E402
 )
 
 METHODS = ("our_method", "official_zgls")
+
+
+def select_run_rows(
+    rows: list[dict[str, Any]],
+    run_signature: str | None = None,
+    *,
+    allow_legacy_input: bool = False,
+) -> tuple[list[dict[str, Any]], str | None]:
+    signatures = {str(row["run_signature"]) for row in rows if row.get("run_signature")}
+    has_legacy_rows = any(not row.get("run_signature") for row in rows)
+    if signatures and has_legacy_rows:
+        raise ValueError("Input mixes signed and legacy attempts; analyze a single homogeneous file")
+    if run_signature is not None:
+        if run_signature not in signatures:
+            raise ValueError(f"Requested run signature not found: {run_signature}")
+        selected_signature: str | None = run_signature
+    elif len(signatures) == 1:
+        selected_signature = next(iter(signatures))
+    elif len(signatures) > 1:
+        raise ValueError("Input contains multiple run signatures; select one with --run-signature")
+    else:
+        if not allow_legacy_input:
+            raise ValueError("Input has no run signature; pass --allow-legacy-input for historical data")
+        selected_signature = None
+
+    if selected_signature is None:
+        selected = [row for row in rows if not row.get("run_signature")]
+    else:
+        selected = [row for row in rows if row.get("run_signature") == selected_signature]
+    seen: set[tuple[str, str]] = set()
+    for row in selected:
+        key = (str(row.get("post_id")), str(row.get("method")))
+        if key in seen:
+            raise ValueError(f"Duplicate attempt for post/method: {key[0]} / {key[1]}")
+        seen.add(key)
+        artifact_path = row.get("receiver_artifact")
+        expected_hash = row.get("receiver_artifact_sha256")
+        if artifact_path:
+            path = Path(str(artifact_path))
+            if not path.is_file():
+                raise ValueError(f"Receiver artifact is missing: {path}")
+            if expected_hash:
+                actual_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+                if actual_hash != expected_hash:
+                    raise ValueError(f"Receiver artifact hash mismatch: {path}")
+            elif not allow_legacy_input:
+                raise ValueError(f"Receiver artifact hash is missing: {path}")
+    return selected, selected_signature
 
 
 def _quality(metrics: dict[str, Any]) -> dict[str, Any]:
@@ -241,17 +290,26 @@ def main() -> int:
     parser.add_argument("--dataset-dir", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--run-signature", help="Analyze exactly this run signature")
+    parser.add_argument(
+        "--allow-legacy-input",
+        action="store_true",
+        help="Allow historical attempts without run signatures or artifact hashes",
+    )
     args = parser.parse_args()
     rows = [
         json.loads(line)
         for line in Path(args.input).read_text(encoding="utf-8").splitlines()
         if line
     ]
+    rows, selected_signature = select_run_rows(
+        rows, args.run_signature, allow_legacy_input=args.allow_legacy_input
+    )
     output = Path(args.output).resolve()
     quality = score_quality(
         rows, output.parent / "metric_inputs", Path(args.dataset_dir).resolve(), args.device
     )
-    report = build_report(rows, quality)
+    report = {**build_report(rows, quality), "run_signature": selected_signature}
     output.write_text(
         json.dumps({**report, "quality_rows": quality}, indent=2) + "\n", encoding="utf-8"
     )

@@ -35,6 +35,7 @@ class ContextSamplerConfig(BaseModel):
     max_ancestors: int = Field(default=8, ge=0)
     include_children: bool = True
     global_fallback: bool = True
+    reply_chain_only: bool = False
 
 
 def _rank_nodes(
@@ -188,9 +189,11 @@ def build_context_dictionary_bundle(
     config: ContextSamplerConfig,
 ) -> dict[str, Any]:
     """Build a deterministic parent-conditioned dictionary and full identity report."""
-    body = normalize_visible_text(post.get("selftext") or post.get("text", ""))
+    body = normalize_visible_text(
+        post.get("selftext") or post.get("text") or post.get("title", "")
+    )
     if not body:
-        raise ValueError("Context-conditioned sampling requires a non-empty post body")
+        raise ValueError("Context-conditioned sampling requires post text or a title")
     post_id = normalize_thing_id(post.get("id")) or stable_hash(body)
     parent_id = normalize_thing_id(selected_parent_id)
     index = index_comment_tree(post)
@@ -201,15 +204,21 @@ def build_context_dictionary_bundle(
         parent_id, selected = None, None
     ancestors = ancestor_chain(index, selected.comment_id, post_id) if selected else []
     mandatory_nodes = ([selected] if selected else []) + ancestors[: config.max_ancestors]
+    if config.reply_chain_only and selected and (config.max_blocks < 2 or config.comment_cap < 1):
+        raise ValueError("Reply-chain sampling needs room for the post and selected parent")
     sibling_nodes = siblings(index, selected.comment_id) if selected else direct_children(index, post_id)
     child_nodes = direct_children(index, selected.comment_id) if selected and config.include_children else []
     used_ids = {node.comment_id for node in mandatory_nodes}
     fallback_nodes = [node for node in index.values() if node.comment_id not in used_ids]
-    tiers = [
-        ("sibling", sibling_nodes),
-        ("child", child_nodes),
-        ("fallback", fallback_nodes if config.global_fallback else []),
-    ]
+    tiers = (
+        []
+        if config.reply_chain_only
+        else [
+            ("sibling", sibling_nodes),
+            ("child", child_nodes),
+            ("fallback", fallback_nodes if config.global_fallback else []),
+        ]
+    )
     optional: list[dict[str, Any]] = []
     selected_texts = {
         normalize_visible_text(node.text).casefold() for node in mandatory_nodes
@@ -231,9 +240,13 @@ def build_context_dictionary_bundle(
     optional = optional[:comment_remaining]
     research_pool = post.get("search_results", [])
     research_list = research_pool if isinstance(research_pool, list) else []
-    ranked_research = rank_frozen_research(
-        research_list, _query_document(post, selected, ancestors)
-    )[: config.research_cap]
+    ranked_research = (
+        []
+        if config.reply_chain_only
+        else rank_frozen_research(
+            research_list, _query_document(post, selected, ancestors)
+        )[: config.research_cap]
+    )
     slots = max(0, config.max_blocks - 1 - len(mandatory))
     weighted, requested = _weighted_fill(
         optional, [_research_entry(item) for item in ranked_research], slots, config

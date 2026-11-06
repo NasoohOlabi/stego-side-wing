@@ -107,6 +107,18 @@ benchmark requires `/health` to identify the loaded model and a service version
 manifest, and `zlg_server_identity.json` together under the local run directory
 before opening them in `stego-results-viewer`.
 
+## Independent recovery pilot
+
+Payload-recovery evidence that is not audit-assisted comes from:
+
+```powershell
+uv run python scripts/run_independent_recovery_pilot.py --probe-zlg
+```
+
+The runner freezes a small offline context, encodes with the lossless multi-frame path, and decodes with `ReceiverPipeline.run_multi_frame`. The receiver gets the shared snapshot, the shared codebook, and the caller-supplied frame order. It does not get sender audit bits, the selected angle index, or the compressed payload. The offline classifier is exact tangent match, not the production LLM decoder. `--probe-zlg` checks `http://127.0.0.1:9000/health` and, only when that responds, runs one visible-text reveal that omits sender token IDs. It does not start llama-server. A successful offline pilot is not a payload-recovery advantage over ZLG. Historical audit-assisted rows stay labeled as they were.
+
+Artifacts land in `metrics/independent_recovery_pilots/<signature>/` as `manifest.json`, `report.json`, `public/`, and `sender_private/`. The signature covers the frozen manifest. `sender_private/` is not a receiver input.
+
 ## Metrics: what they mean
 
 | Metric | Interpretation | Reporting caution |

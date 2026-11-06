@@ -132,6 +132,13 @@ WorkflowStegoPromptStyle = Literal[
     "natural_sharpened",
     # BARB: strong-opinion / strong-emotion, thread-specific, anti-platitude flavor.
     "barb",
+    # WREN G0-G3 writing-mechanism arms. Production default remains "natural" (G1).
+    "wren_g0",
+    "wren_g1",
+    "wren_g2",
+    "wren_g3",
+    "wren_g4",
+    "wren_g5",
 ]
 
 # --- Workflow capacity & URL fetch (defaults in code; WORKFLOW_* overrides: process env only) ---
@@ -460,6 +467,18 @@ def get_workflow_stego_prompt_style() -> WorkflowStegoPromptStyle:
         return "natural_sharpened"
     if raw in ("barb", "argumentative", "reddit_bite"):
         return "barb"
+    if raw in ("wren_g0", "g0", "wren_g0_control"):
+        return "wren_g0"
+    if raw in ("wren_g1", "g1", "wren_g1_baseline"):
+        return "wren_g1"
+    if raw in ("wren_g2", "g2", "wren_g2_control"):
+        return "wren_g2"
+    if raw in ("wren_g3", "g3", "wren_g3_minimal"):
+        return "wren_g3"
+    if raw in ("wren_g4", "g4", "wren_g4_examples"):
+        return "wren_g4"
+    if raw in ("wren_g5", "g5", "wren_g5_examples"):
+        return "wren_g5"
     return "natural"
 
 
@@ -493,13 +512,20 @@ def get_workflow_decode_llm_max_tries() -> int:
 
 
 def get_workflow_stego_llm_temperature() -> float:
-    """Encode/decode LLM sampling temperature for the selected profile."""
+    """Writer LLM sampling temperature for the selected profile."""
     default = _workflow_encoding_float_default("stego_llm_temperature", 0.7)
     return _workflow_env_float(
         "WORKFLOW_STEGO_LLM_TEMPERATURE",
         default,
         min_value=0.0,
         max_value=2.0,
+    )
+
+
+def get_workflow_decode_llm_temperature() -> float:
+    """Decode with deterministic sampling unless explicitly overridden."""
+    return _workflow_env_float(
+        "WORKFLOW_DECODE_LLM_TEMPERATURE", 0.0, min_value=0.0, max_value=2.0
     )
 
 
@@ -664,6 +690,11 @@ def get_workflow_context_global_fallback() -> bool:
     return _workflow_env_on_off("WORKFLOW_CONTEXT_GLOBAL_FALLBACK", default=True)
 
 
+def get_workflow_context_reply_chain_only() -> bool:
+    """Keep contextual angle sources within the selected reply's ancestry."""
+    return _workflow_env_on_off("WORKFLOW_CONTEXT_REPLY_CHAIN_ONLY", default=True)
+
+
 def get_workflow_angles_max_input_blocks() -> int:
     """Maximum total text blocks passed into angle generation / shared dictionary users."""
     low, mid, high = WORKFLOW_CAPACITY_TIER_ANGLES_MAX_INPUT_BLOCKS
@@ -782,6 +813,7 @@ def get_workflow_encoding_settings() -> dict[str, str | int | float | bool | Non
         "decode_semantic_top_n": get_workflow_decode_semantic_top_n(),
         "decode_llm_max_tries": get_workflow_decode_llm_max_tries(),
         "stego_llm_temperature": get_workflow_stego_llm_temperature(),
+        "decode_llm_temperature": get_workflow_decode_llm_temperature(),
         "decode_strict_default": get_workflow_decode_strict_default(),
         "barb_stance_gate": get_workflow_barb_stance_gate(),
         "lm_studio_model": get_workflow_lm_studio_model(),

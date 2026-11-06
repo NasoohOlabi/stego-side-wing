@@ -25,9 +25,27 @@ from services.judge_slate_service import (
     build_standout,
     build_weak_link,
     load_post_comments,
+    slate_seed_key,
+)
+from services.wren_experiment import (
+    LEGACY_PROTOCOL_VERSION,
+    WREN_PROTOCOL_VERSION,
+    WrenCandidate,
+    WrenTaskIdentity,
+    completed_task_ids,
+    has_j1_carrier,
+    identity_task_id,
+    pending_tasks,
+    public_task,
+    sha256_text,
+    slate_fingerprint,
+    structured_candidates,
+    validate_j1_slate,
+    validate_paired_distractor_parity,
 )
 
 METRICS = ("standout", "weak_link", "suspicion", "attribution", "register")
+PROTOCOLS = (WREN_PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION)
 
 
 def _load(path: Path) -> list[dict[str, Any]]:
@@ -99,17 +117,16 @@ def _run(
     schema_hash: str,
     config: CodexJudgeConfig,
 ) -> dict[str, Any]:
-    task_id = _task_id(task, prompt_hash, schema_hash, config)
     result = run_codex_judge(_render(template, task["prompt_fields"]), schema, config)
     return {
         **task,
-        "task_id": task_id,
         "result": result.parsed,
         "raw_response": result.text,
         "error": result.error,
         "error_detail": result.error_detail,
         "judge_backend": config.backend,
         "judge_model": config.model,
+        "resolved_judge_model": config.model,
         "reasoning_effort": config.reasoning_effort,
         "codex_cli_version": result.codex_version,
         "judge_prompt_sha256": prompt_hash,
@@ -119,14 +136,100 @@ def _run(
     }
 
 
-def _task_id(
-    task: dict[str, Any], prompt_hash: str, schema_hash: str, config: CodexJudgeConfig
-) -> str:
-    identity = (
-        f"{task['metric']}:{task['pair_id']}:{task['method']}:{prompt_hash}:"
-        f"{schema_hash}:{config.backend}:{config.model}:{config.reasoning_effort}"
+def _assign_identity(
+    task: dict[str, Any],
+    template: str,
+    prompt_hash: str,
+    schema_hash: str,
+    config: CodexJudgeConfig,
+    protocol_version: str,
+    repeat_id: str,
+) -> None:
+    rendered = _render(template, task["prompt_fields"])
+    seed = str(task.get("slate_seed") or slate_seed_key(task["metric"], task["post_id"], task["pair_id"]))
+    candidates = _task_candidates(task)
+    _stamp_identity_fields(task, protocol_version, repeat_id, seed, rendered, candidates, config.model)
+    task["task_id"] = identity_task_id(
+        _identity(task, prompt_hash, schema_hash, config, protocol_version, repeat_id, seed, candidates)
     )
-    return hashlib.sha256(identity.encode()).hexdigest()
+    _validate_standout(task, candidates)
+
+
+def _stamp_identity_fields(
+    task: dict[str, Any],
+    protocol_version: str,
+    repeat_id: str,
+    seed: str,
+    rendered: str,
+    candidates: list[WrenCandidate],
+    model: str,
+) -> None:
+    task["protocol_version"] = protocol_version
+    task["repeat_id"] = repeat_id
+    task["slate_seed"] = seed
+    task["candidates"] = [item.model_dump() for item in candidates]
+    task["rendered_prompt_sha256"] = sha256_text(rendered)
+    task["resolved_judge_model"] = model
+
+
+def _identity(
+    task: dict[str, Any],
+    prompt_hash: str,
+    schema_hash: str,
+    config: CodexJudgeConfig,
+    protocol_version: str,
+    repeat_id: str,
+    seed: str,
+    candidates: list[WrenCandidate],
+) -> WrenTaskIdentity:
+    return WrenTaskIdentity(
+        protocol_version=protocol_version,
+        metric=str(task["metric"]),
+        pair_id=str(task["pair_id"]),
+        method=str(task["method"]),
+        rendered_prompt_sha256=str(task["rendered_prompt_sha256"]),
+        template_sha256=prompt_hash,
+        schema_sha256=schema_hash,
+        judge_backend=config.backend,
+        resolved_judge_model=config.model,
+        reasoning_effort=config.reasoning_effort,
+        slate_seed=seed,
+        repeat_id=repeat_id,
+        slate_fingerprint=slate_fingerprint([item.text for item in candidates]),
+    )
+
+
+def _validate_standout(task: dict[str, Any], candidates: list[WrenCandidate]) -> None:
+    if task["metric"] != "standout" or not candidates:
+        return
+    carrier = str(task.get("carrier_text") or "")
+    if not carrier.strip():
+        return
+    validate_j1_slate(candidates, int(task["answer"]["inserted_index"]), carrier)
+
+
+def _task_candidates(task: dict[str, Any]) -> list[WrenCandidate]:
+    raw = task.get("candidates") or []
+    if raw:
+        return [WrenCandidate(index=int(item["index"]), text=str(item["text"])) for item in raw]
+    numbered = (task.get("prompt_fields") or {}).get("numbered_comments")
+    return structured_candidates(str(numbered)) if numbered else []
+
+
+def _prepare_tasks(
+    tasks: list[dict[str, Any]],
+    template: str,
+    prompt_hash: str,
+    schema_hash: str,
+    config: CodexJudgeConfig,
+    protocol_version: str,
+    repeat_id: str,
+) -> list[dict[str, Any]]:
+    for task in tasks:
+        _assign_identity(task, template, prompt_hash, schema_hash, config, protocol_version, repeat_id)
+    if any(task["metric"] == "standout" for task in tasks):
+        validate_paired_distractor_parity(tasks)
+    return tasks
 
 
 def _write_progress(path: Path, metric: str, total: int, completed: int, errors: int) -> None:
@@ -160,6 +263,8 @@ def main() -> int:
     parser.add_argument("--control", action="store_true")
     parser.add_argument("--control-method", default="our_method")
     parser.add_argument("--treatment-method", default="zlg")
+    parser.add_argument("--protocol-version", choices=PROTOCOLS, default=WREN_PROTOCOL_VERSION)
+    parser.add_argument("--repeat-id", default="r0")
     args = parser.parse_args()
     directory = Path(args.run_dir) / "comparison_dataset" / "codex_judgments"
     directory.mkdir(parents=True, exist_ok=True)
@@ -181,31 +286,20 @@ def main() -> int:
         reasoning_effort=args.reasoning_effort,
         ignore_user_config=args.backend == "codex",
     )
-    for task in tasks:
-        task["task_id"] = _task_id(task, prompt_hash, schema_hash, config)
-    public_tasks = [
-        {key: value for key, value in task.items() if key != "answer"} for task in tasks
-    ]
+    _prepare_tasks(
+        tasks, template, prompt_hash, schema_hash, config, args.protocol_version, args.repeat_id
+    )
     (directory / f"{args.metric}_tasks.jsonl").write_text(
-        "\n".join(json.dumps(x, ensure_ascii=False) for x in public_tasks) + "\n", encoding="utf-8"
+        "".join(json.dumps(public_task(x), ensure_ascii=False) + "\n" for x in tasks), encoding="utf-8"
     )
     (directory / f"{args.metric}_answer_key.jsonl").write_text(
-        "\n".join(json.dumps({"task_id": x["task_id"], "answer": x["answer"]}) for x in tasks)
-        + "\n",
+        "".join(json.dumps({"task_id": x["task_id"], "answer": x["answer"]}) + "\n" for x in tasks),
         encoding="utf-8",
     )
     output = directory / f"{args.metric}_judgments.jsonl"
-    task_ids = {task["task_id"] for task in tasks}
-    done = (
-        {
-            row.get("task_id")
-            for row in _load(output)
-            if row.get("task_id") in task_ids and row.get("error") is None
-        }
-        if output.exists()
-        else set()
-    )
-    pending = [task for task in tasks if task["task_id"] not in done]
+    done = completed_task_ids(_load(output) if output.exists() else [])
+    judgeable = [task for task in tasks if task["metric"] != "standout" or has_j1_carrier(task)]
+    pending = pending_tasks(judgeable, done)
     progress = directory / f"{args.metric}_progress.json"
     completed, errors = len(done), 0
     _write_progress(progress, args.metric, len(tasks), completed, errors)
@@ -226,6 +320,7 @@ def main() -> int:
 
 
 # Public experiment interfaces; retain legacy helper names for compatibility.
+prepare_tasks = _prepare_tasks
 run_judge_task = _run
 
 

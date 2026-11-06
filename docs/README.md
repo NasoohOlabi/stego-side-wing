@@ -19,6 +19,8 @@ Agent-friendly map for project documentation. Root `README.md` remains the proje
 
 ## Results And Benchmarks
 
+- [Recovery diagnosis and bounded development (2026-10-03)](reports/2026-10-03-recovery-diagnosis-and-development.md) - latest recovery finding: classification disagreement; Luna pilot stopped no-go at 4/7 attempted exact recoveries, with three unattempted.
+- [Exact OPPRESSION pointers and source-excerpt batch (2026-10-03)](reports/2026-10-03-oppression-implementation-and-batch.md) - compression accounting and the earlier 7/25 live recovery result.
 - [LUCID fresh research service](operations/lucid-fresh-research-service.md) - always-on research→angles worker for a clean TangentsDB-v1 corpus (Google→DDG→Bing, 24h sleep on quota).
 - [LUCID continuous generation campaign](operations/lucid-continuous-generation-campaign.md) - persistent fetch/research/GPU-angle lanes, quota workarounds, watchdog, viewer, validation, and recovery procedures.
 - [Current research state (2026-08-08)](reports/2026-08-08-current-research-state.md) - authoritative status: LUCID refactor frozen pending clean samples; TangentsDB-v1 bulk run is contaminated-cache smoke only.

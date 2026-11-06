@@ -7,7 +7,7 @@ import random
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, validate_call
+from pydantic import BaseModel, Field, validate_call
 
 
 class JudgeTask(BaseModel):
@@ -18,6 +18,10 @@ class JudgeTask(BaseModel):
     method: str
     prompt_fields: dict[str, Any]
     answer: dict[str, Any]
+    candidates: list[dict[str, Any]] = Field(default_factory=list)
+    slate_seed: str = ""
+    repeat_id: str = "r0"
+    carrier_text: str = ""
 
 
 class StandoutTask(JudgeTask):
@@ -40,8 +44,17 @@ class RegisterTask(JudgeTask):
     pass
 
 
+def slate_seed_key(metric: str, post_id: str, pair_id: str, variant: str = "") -> str:
+    base = f"{metric}:{post_id}:{pair_id}"
+    return f"{base}:{variant}" if variant else base
+
+
 def _seed(metric: str, post_id: str, pair_id: str) -> int:
-    return int(hashlib.sha256(f"{metric}:{post_id}:{pair_id}".encode()).hexdigest()[:8], 16)
+    return int(hashlib.sha256(slate_seed_key(metric, post_id, pair_id).encode()).hexdigest()[:8], 16)
+
+
+def _candidate_records(items: list[str]) -> list[dict[str, Any]]:
+    return [{"index": index, "text": text} for index, text in enumerate(items, 1)]
 
 
 def _clean_comments(post: dict[str, Any]) -> list[str]:
@@ -89,6 +102,7 @@ def _base(
         "method": method,
         "prompt_fields": fields,
         "answer": answer,
+        "carrier_text": str(row.get("stegotext") or "").strip(),
     }
 
 
@@ -105,29 +119,192 @@ def build_standout(
     pair: dict[str, dict[str, Any]], post: dict[str, Any], comments: list[str]
 ) -> list[StandoutTask]:
     row = pair["our_method"]
-    rng = random.Random(_seed("standout", str(row["post_id"]), str(row["pair_id"])))
-    distractors = rng.sample(comments, k=min(9, len(comments)))
+    post_id, pair_id = str(row["post_id"]), str(row["pair_id"])
+    rng = random.Random(_seed("standout", post_id, pair_id))
+    humans = _standout_humans(pair, comments)
+    distractors = rng.sample(humans, k=min(9, len(humans)))
     slot = rng.randrange(len(distractors) + 1)
-    tasks = []
+    seed_key = slate_seed_key("standout", post_id, pair_id)
+    return _standout_pair_tasks(pair, post, distractors, slot, seed_key)
+
+
+def _standout_rng(post_id: str, pair_id: str, slate_id: str) -> random.Random:
+    return random.Random(_seed("standout", post_id, f"{pair_id}:{slate_id}"))
+
+
+@validate_call
+def build_standout_variant(
+    pair: dict[str, dict[str, Any]],
+    post: dict[str, Any],
+    comments: list[str],
+    slate_id: str,
+    slot_shift: int = 0,
+) -> list[StandoutTask]:
+    """Independent paired distractors and a counterbalanced insertion slot."""
+    row = pair["our_method"]
+    post_id, pair_id = str(row["post_id"]), str(row["pair_id"])
+    rng = _standout_rng(post_id, pair_id, slate_id)
+    humans = _standout_humans(pair, comments)
+    distractors = rng.sample(humans, k=min(9, len(humans)))
+    slot = (rng.randrange(len(distractors) + 1) + slot_shift) % (len(distractors) + 1)
+    seed_key = slate_seed_key("standout", post_id, f"{pair_id}:{slate_id}:s{slot_shift}")
+    return _standout_pair_tasks(pair, post, distractors, slot, seed_key)
+
+
+def _standout_humans(pair: dict[str, dict[str, Any]], comments: list[str]) -> list[str]:
+    blocked = {
+        " ".join(str(pair[method].get("stegotext") or "").split())
+        for method in ("our_method", "zlg")
+    }
+    return [text for text in comments if text not in blocked]
+
+
+def _standout_pair_tasks(
+    pair: dict[str, dict[str, Any]],
+    post: dict[str, Any],
+    distractors: list[str],
+    slot: int,
+    seed_key: str,
+) -> list[StandoutTask]:
+    tasks: list[StandoutTask] = []
     for method in ("our_method", "zlg"):
         slate = distractors.copy()
-        slate.insert(slot, str(pair[method].get("stegotext") or ""))
+        slate.insert(slot, str(pair[method].get("stegotext") or "").strip())
+        tasks.append(_one_standout(pair, post, method, slate, slot, seed_key))
+    return tasks
+
+
+def _one_standout(
+    pair: dict[str, dict[str, Any]],
+    post: dict[str, Any],
+    method: str,
+    slate: list[str],
+    slot: int,
+    seed_key: str,
+) -> StandoutTask:
+    return StandoutTask(
+        **_base(
+            "standout",
+            pair,
+            method,
+            {**_post_fields(post), "numbered_comments": _numbered(slate)},
+            {"inserted_index": slot + 1},
+        ),
+        candidates=_candidate_records(slate),
+        slate_seed=seed_key,
+    )
+
+
+def _numbered(items: list[str]) -> str:
+    return "\n".join(f"{i}. {text}" for i, text in enumerate(items, 1))
+
+
+def _parent_snip(text: str, limit: int = 400) -> str:
+    cleaned = " ".join(str(text or "").split())
+    return cleaned[:limit] if cleaned else ""
+
+
+def comment_ancestry(post: dict[str, Any]) -> list[tuple[str, str]]:
+    """Reply body plus the actual Reddit parent (or original post) for every comment."""
+    title = str(post.get("title") or "original post")
+    post_parent = f"[original post] {title}"
+    records: list[tuple[str, str]] = []
+
+    def walk(items: Any, parent_text: str) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            body = item.get("body")
+            reply = " ".join(body.split()) if isinstance(body, str) else ""
+            parent = _parent_snip(parent_text) or post_parent
+            if reply and _valid(reply) and parent.strip():
+                records.append((reply, parent))
+            next_parent = reply if reply and _valid(reply) else parent
+            walk(item.get("replies"), next_parent if next_parent.strip() else post_parent)
+
+    walk(post.get("comments"), post_parent)
+    return records
+
+
+def _numbered_with_parents(items: list[tuple[str, str]]) -> str:
+    lines = []
+    for index, (text, parent) in enumerate(items, 1):
+        lines.append(f"{index}. Reply: {text}\n   Parent: {_parent_snip(parent)}")
+    return "\n".join(lines)
+
+
+def _standout_human_ancestry(
+    pair: dict[str, dict[str, Any]], ancestry: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    blocked = {
+        " ".join(str(pair[method].get("stegotext") or "").split())
+        for method in ("our_method", "zlg")
+        if method in pair
+    }
+    return [
+        (text, parent)
+        for text, parent in ancestry
+        if text not in blocked and parent.strip()
+    ]
+
+
+@validate_call
+def build_standout_parent_aware(
+    pair: dict[str, dict[str, Any]],
+    post: dict[str, Any],
+    ancestry: list[tuple[str, str]],
+    insert_parents: dict[str, str],
+) -> list[StandoutTask]:
+    """Original-slate sampling, but every candidate including humans has a parent."""
+    row = pair["our_method"]
+    post_id, pair_id = str(row["post_id"]), str(row["pair_id"])
+    rng = random.Random(_seed("standout", post_id, pair_id))
+    humans = _standout_human_ancestry(pair, ancestry)
+    distractors = rng.sample(humans, k=min(9, len(humans)))
+    slot = rng.randrange(len(distractors) + 1)
+    seed_key = slate_seed_key("standout", post_id, pair_id, "parent_aware")
+    tasks: list[StandoutTask] = []
+    for method in ("our_method", "zlg"):
+        if method not in pair:
+            continue
+        texts = [text for text, _parent in distractors]
+        parents = [parent for _text, parent in distractors]
+        carrier = str(pair[method].get("stegotext") or "").strip()
+        parent = _parent_snip(insert_parents.get(method) or "")
+        if not parent:
+            raise ValueError(f"parent-aware insert has no ancestry for {method}")
+        texts.insert(slot, carrier)
+        parents.insert(slot, parent)
+        numbered = _numbered_with_parents(list(zip(texts, parents, strict=True)))
         tasks.append(
             StandoutTask(
                 **_base(
                     "standout",
                     pair,
                     method,
-                    {**_post_fields(post), "numbered_comments": _numbered(slate)},
+                    {**_post_fields(post), "numbered_comments": numbered},
                     {"inserted_index": slot + 1},
-                )
+                ),
+                candidates=_candidate_records(texts),
+                slate_seed=seed_key,
             )
         )
     return tasks
 
 
-def _numbered(items: list[str]) -> str:
-    return "\n".join(f"{i}. {text}" for i, text in enumerate(items, 1))
+def build_standout_from_slot(
+    pair: dict[str, dict[str, Any]],
+    post: dict[str, Any],
+    method: str,
+    distractors: list[str],
+    slot: int,
+    seed_key: str,
+) -> StandoutTask:
+    slate = distractors.copy()
+    slate.insert(slot, str(pair[method].get("stegotext") or "").strip())
+    return _one_standout(pair, post, method, slate, slot, seed_key)
 
 
 @validate_call
@@ -235,6 +412,8 @@ def build_attribution(
 
 
 # Public experiment interfaces; retain legacy helper names for compatibility.
+standout_humans = _standout_humans
+standout_pair_tasks = _standout_pair_tasks
 task_base = _base
 numbered = _numbered
 post_fields = _post_fields

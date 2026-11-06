@@ -23,13 +23,17 @@ from workflows.utils.protocol_utils import (
 )
 from workflows.utils.protocol_utils import stable_hash, text_preview
 from workflows.utils.stego_codec import (
+    MULTI_FRAME_MAGIC,
+    MULTI_FRAME_VERSION,
+    bits_crc32,
     build_dictionary,
     build_dictionary_report,
+    build_shared_payload_dictionary,
     decode_elias_gamma,
+    decompress_after_embed_prefix,
     flatten_nested_angles,
-    from_binary_utf8,
+    observed_comment_selection_index,
     parse_multi_frame_stream,
-    recover_payload_bruteforce_comment_bits,
     recover_payload_with_compressed_full,
     recoverable_frame_bit_candidates_from_observations,
     unprotect_payload,
@@ -311,10 +315,8 @@ def _decode_configured_payload(protected_payload: str, payload_transform: str) -
     return payload
 
 
-def _recover_protected_payload_from_bits(bits: str) -> str:
-    if not bits.startswith("0"):
-        raise RuntimeError("Unsupported multi-frame payload compression mode")
-    payload = from_binary_utf8(bits[1:])
+def _recover_protected_payload_from_bits(bits: str, dictionary: list[str] | None = None) -> str:
+    payload = decompress_after_embed_prefix(bits, dictionary or [], 0, 0)
     if payload is None:
         raise RuntimeError("Could not decode protected payload bits")
     return payload
@@ -337,6 +339,15 @@ def _frame_observation(
     }
     if decoded_index is None:
         return {**base, "failed": True, "error": "angle_decode_failed"}
+    if observed_comment_selection_index(context, comment.get("parent_id")) is None:
+        return {
+            **base,
+            "decoded_angle_index": decoded_index,
+            "frame_candidates": [],
+            "capacity": 0,
+            "failed": True,
+            "error": "parent_not_in_snapshot",
+        }
     candidates = recoverable_frame_bit_candidates_from_observations(
         post=context,
         parent_id=comment.get("parent_id"),
@@ -353,7 +364,7 @@ def _frame_observation(
     }
 
 
-def _recover_multi_frame_stream(frames: list[dict[str, Any]]) -> str | None:
+def _recover_multi_frame_stream(frames: list[dict[str, Any]]) -> tuple[str | None, bool]:
     streams = [""]
     for frame in frames:
         next_streams = [
@@ -364,21 +375,52 @@ def _recover_multi_frame_stream(frames: list[dict[str, Any]]) -> str | None:
         ]
         streams = list(dict.fromkeys(next_streams))[:65536]
         if not streams:
-            return None
+            return None, False
     valid_streams = [
         stream for stream in streams if parse_multi_frame_stream(stream, len(frames)) is not None
     ]
+    integrity_failure = any(
+        stream.startswith(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION)
+        and _multi_frame_checksum_invalid(stream, len(frames))
+        for stream in streams
+    )
     payloads = {
         parsed["payload_bits"]
         for stream in valid_streams
         if (parsed := parse_multi_frame_stream(stream, len(frames))) is not None
     }
-    return valid_streams[0] if len(payloads) == 1 else None
+    return (valid_streams[0], False) if len(payloads) == 1 else (None, integrity_failure)
+
+
+def _multi_frame_checksum_invalid(stream: str, expected_frame_count: int) -> bool:
+    """Distinguish a damaged CRC stream from malformed framing."""
+    parsed = parse_multi_frame_stream(stream, expected_frame_count)
+    if parsed is not None:
+        return False
+    offset = len(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION)
+    count = decode_elias_gamma(stream, offset)
+    if count is None or count[0] != expected_frame_count:
+        return False
+    length = decode_elias_gamma(stream, count[1])
+    if length is None:
+        return False
+    payload_len, payload_start = length
+    payload_end = payload_start + payload_len
+    checksum_end = payload_end + 32
+    if checksum_end > len(stream) or set(stream[checksum_end:]) - {"0"}:
+        return False
+    expected = format(bits_crc32(stream[payload_start:payload_end]), "032b")
+    return stream[payload_end:checksum_end] != expected
 
 
 def _compact_prefix_is_valid(stream: str, expected_frame_count: int) -> bool:
     """Reject candidates once their self-delimiting control prefix is known."""
-    count = decode_elias_gamma(stream)
+    version_prefix = MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION
+    if len(stream) < len(version_prefix) and version_prefix.startswith(stream):
+        return True
+    versioned = stream.startswith(version_prefix)
+    offset = len(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION) if versioned else 0
+    count = decode_elias_gamma(stream, offset)
     if count is None:
         return True
     frame_count, offset = count
@@ -389,6 +431,7 @@ def _compact_prefix_is_valid(stream: str, expected_frame_count: int) -> bool:
         return True
     payload_bit_length, payload_start = length
     payload_end = payload_start + payload_bit_length
+    payload_end += 32 if versioned else 0
     return len(stream) <= payload_end or set(stream[payload_end:]) <= {"0"}
 
 
@@ -419,6 +462,7 @@ def _multi_frame_success(
     payload: str,
     payload_transform: str,
     framed_bits: str,
+    parsed: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "succeeded": True,
@@ -431,7 +475,11 @@ def _multi_frame_success(
             "decoded_frames": len(valid_frames),
             "failed_frames": sum(bool(frame.get("failed")) for frame in frames),
             "ordering_source": "caller_supplied_frame_order",
-            "protocol": "multi_frame_count_length_v1",
+            "protocol": parsed["protocol"],
+            "integrity_status": "verified" if parsed["integrity_verified"] else "missing",
+            "integrity_verified": parsed["integrity_verified"],
+            "integrity_bits": len(parsed["integrity_bits"]),
+            "protocol_overhead_bits": parsed["protocol_overhead_bits"],
             "payload_transform": payload_transform,
             "framed_payload_bits": framed_bits,
         },
@@ -624,21 +672,11 @@ class ReceiverPipeline:
             recovery_meta["recovery_source"] = "audit_assisted_compressed_full"
             recovery_meta["used_compressed_full"] = True
         else:
-            got = recover_payload_bruteforce_comment_bits(
-                dictionary,
-                pre_sender_post,
-                nested_angles,
-                authoritative_idx,
-                max_padding_bits=max_padding_bits,
+            raise RuntimeError(
+                "Independent single-comment recovery is unavailable for the legacy "
+                "modulo selection channel. Supply sender audit data for audit-assisted "
+                "reconstruction or use the lossless multi-frame receiver."
             )
-            if got is None:
-                raise RuntimeError(
-                    "Could not recover payload (try optional compressed_bitstring or "
-                    "increase max_padding_bits)"
-                )
-            protected_payload, recovery_meta = got
-            recovery_meta["recovery_source"] = "pure_selection_channel"
-            recovery_meta["used_compressed_full"] = False
 
         payload = _decode_configured_payload(protected_payload, resolved_transform)
         recovery_meta["payload_carrier"] = "selection_channel"
@@ -733,14 +771,27 @@ class ReceiverPipeline:
         valid_frames = [frame for frame in ordered_frames if not frame.get("failed")]
         if len(valid_frames) != len(ordered_frames) or not valid_frames:
             return _multi_frame_failure(ordered_frames, valid_frames)
-        framed_bits = _recover_multi_frame_stream(valid_frames)
+        framed_bits, integrity_failure = _recover_multi_frame_stream(valid_frames)
         resolved_transform = payload_transform or get_workflow_payload_transform()
         if framed_bits is None:
+            if integrity_failure:
+                failure = _multi_frame_failure(ordered_frames, valid_frames)
+                failure["error"] = "Multi-frame payload integrity check failed"
+                failure["recovery_meta"]["protocol"] = "multi_frame_crc32_v2"
+                failure["recovery_meta"]["integrity_status"] = "failed"
+                return failure
             return _multi_frame_failure(ordered_frames, valid_frames)
         parsed = parse_multi_frame_stream(framed_bits, len(valid_frames))
         if parsed is None:
             return _multi_frame_failure(ordered_frames, valid_frames)
-        protected_payload = _recover_protected_payload_from_bits(parsed["payload_bits"])
+        dictionary = (
+            build_shared_payload_dictionary(
+                [build_pre_sender_post_all(post, sender_user_id) for post in posts_or_profile_feed]
+            )
+            if str(parsed["payload_bits"]).startswith("1")
+            else []
+        )
+        protected_payload = _recover_protected_payload_from_bits(parsed["payload_bits"], dictionary)
         payload = _decode_configured_payload(protected_payload, resolved_transform)
         return _multi_frame_success(
             ordered_frames,
@@ -749,6 +800,7 @@ class ReceiverPipeline:
             payload,
             resolved_transform,
             framed_bits,
+            parsed,
         )
 
     def run(
@@ -798,9 +850,7 @@ class ReceiverPipeline:
         rebuilt, rebuild_info = self.rebuild_context(
             pre_sender,
             selected_parent_id=(
-                str(located.get("parent_id"))
-                if located.get("parent_id") is not None
-                else None
+                str(located.get("parent_id")) if located.get("parent_id") is not None else None
             ),
             use_fetch_cache=use_fetch_cache,
             use_terms_cache=use_terms_cache,

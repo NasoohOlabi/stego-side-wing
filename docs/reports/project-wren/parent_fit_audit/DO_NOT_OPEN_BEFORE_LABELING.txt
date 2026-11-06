@@ -1,0 +1,3 @@
+Keep sealed_key.jsonl and joined.jsonl closed.
+labels.jsonl annotator a1 is not Nasouh. Do not copy it.
+Write only nasouh_labels.jsonl.

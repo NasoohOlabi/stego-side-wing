@@ -40,6 +40,20 @@ def test_payload_is_deterministic_and_exactly_64_bits() -> None:
     assert len(payload.encode("utf-8")) * 8 == 64
 
 
+def test_our_accounting_uses_full_multiframe_protocol_overhead() -> None:
+    module = _load_module()
+
+    accounting = module._our_accounting(
+        {"recovery_meta": {"control_bit_length": 21, "protocol_overhead_bits": 71,
+                           "payload_bit_length": 64}},
+        recovered=True,
+        payload_bits_target=64,
+    )
+
+    assert accounting["protocol_overhead_bits"] == 71
+    assert accounting["total_embedded_bits"] == 135
+
+
 def test_pilot_gate_requires_complete_paired_attempts() -> None:
     module = _load_module()
     rows = [_row(method, f"p{index}") for index in range(25) for method in module.METHODS]
@@ -72,6 +86,27 @@ def test_completed_run_resume_filters_pilot_to_first_25_posts() -> None:
     pilot = module._rows_for_posts(rows, [f"p{index}" for index in range(25)])
 
     assert module._summary(pilot, 25)["expansion_gate_passed"] is True
+
+
+@pytest.mark.parametrize("post_count", [100, 101])
+def test_final_summary_uses_validated_manifest_post_count(
+    tmp_path: Path, post_count: int
+) -> None:
+    module = _load_module()
+    post_ids = [f"p{index}" for index in range(post_count)]
+    rows = [
+        _row(method, post_id)
+        for post_id in post_ids
+        for method in module.METHODS
+    ]
+
+    summary = module._write_final_summary(
+        tmp_path / "summary.json", rows, post_ids, "signature"
+    )
+
+    assert summary["complete"] is True
+    assert summary["requested_posts"] == post_count
+    assert json.loads((tmp_path / "summary.json").read_text(encoding="utf-8")) == summary
 
 
 def test_resume_ignores_rows_from_a_different_run_signature(tmp_path: Path) -> None:
@@ -108,6 +143,90 @@ def test_run_signature_covers_comparison_configuration() -> None:
     changed = SimpleNamespace(**{**vars(base), "max_total_words": 321})
 
     assert module._run_signature(manifest, base) != module._run_signature(manifest, changed)
+
+
+def test_run_signature_changes_with_resolved_environment_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_module()
+    manifest = {"manifest_id": "frozen"}
+    args = SimpleNamespace(
+        comparison_mode="capacity_matched",
+        zlg_server_url="http://127.0.0.1:9000",
+        max_carriers=8,
+        max_total_words=320,
+        max_retries=3,
+        zlg_max_new_tokens=640,
+        allow_dirty=False,
+        zlg_server_identity={"status": "ok", "model": "qwen-test"},
+    )
+    monkeypatch.setenv("WORKFLOW_STEGO_LLM_TEMPERATURE", "0.31")
+    first = module._run_signature(manifest, args)
+    monkeypatch.setenv("WORKFLOW_STEGO_LLM_TEMPERATURE", "0.32")
+
+    assert module._run_signature(manifest, args) != first
+
+
+def test_receiver_artifacts_are_signature_scoped_and_never_overwritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_module()
+    evidence = {"frames": ["evidence"]}
+
+    def _run_zlg(*call_args: Any) -> dict[str, Any]:
+        assert call_args[3] == 987
+        return {
+            "accepted": True,
+            "frames": [],
+            "stegotexts": [],
+            "_receiver_artifact": evidence,
+        }
+
+    monkeypatch.setattr(
+        module,
+        "_run_zlg",
+        _run_zlg,
+    )
+    args = SimpleNamespace(
+        comparison_mode="capacity_matched",
+        max_carriers=1,
+        max_total_words=20,
+        max_retries=1,
+        zlg_max_new_tokens=10,
+        zlg_server_url="http://127.0.0.1:9000",
+        zlg_server_identity={"model": "test"},
+        run_signature="signature-a",
+        run_dir=str(tmp_path),
+        payload_seeds={"p1": 987},
+    )
+
+    row = module._run_tuple("p1", "official_zgls", {}, args)
+    artifact = Path(row["receiver_artifact"])
+    original = artifact.read_bytes()
+
+    assert "signature-a" in artifact.parts
+    assert row["receiver_artifact_sha256"] == module.hashlib.sha256(original).hexdigest()
+    resumed = module._run_tuple("p1", "official_zgls", {}, args)
+    assert Path(resumed["receiver_artifact"]).read_bytes() == original
+    evidence["frames"] = ["different evidence"]
+    with pytest.raises(ValueError, match="Refusing to replace"):
+        module._run_tuple("p1", "official_zgls", {}, args)
+
+
+def test_manifest_payload_seed_assignments_are_exact_and_unique() -> None:
+    module = _load_module()
+    seed = 987
+    assignment = {
+        "post_id": "p1",
+        "seed": seed,
+        "payload_sha256": module.hashlib.sha256(module._payload("p1", seed).encode()).hexdigest(),
+    }
+
+    assert module._manifest_payload_seeds({"payload_assignments": [assignment]}, ["p1"]) == {
+        "p1": seed
+    }
+    with pytest.raises(ValueError, match="payload assignment"):
+        module._manifest_payload_seeds({"payload_assignments": [assignment, assignment]}, ["p1"])
 
 
 def test_zlg_server_identity_requires_and_records_a_version(

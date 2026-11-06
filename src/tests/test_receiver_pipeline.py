@@ -1,7 +1,10 @@
 """Receiver pipeline unit tests (mocked rebuild / decode)."""
 
+import pytest
+
 from workflows.pipelines.receiver import (
     ReceiverPipeline,
+    _frame_observation,
     build_pre_sender_post,
     locate_sender_stego_comment,
     nested_angles_from_post,
@@ -9,8 +12,38 @@ from workflows.pipelines.receiver import (
 from workflows.pipelines.stego import StegoPipeline
 from workflows.utils.stego_codec import (
     augment_post,
+    comment_selection_index,
     extract_invisible_payload,
 )
+
+
+def test_multi_frame_observation_requires_parent_in_snapshot():
+    post = {
+        "id": "post1",
+        "comments": [{"id": "c1"}, {"id": "c2"}, {"id": "c3"}],
+    }
+    angles = [{"idx": 0}, {"idx": 1}]
+
+    def observe(parent_id):
+        return _frame_observation(post, {"id": "reply", "parent_id": parent_id}, post, angles, 0, 0)
+
+    for root_parent in (None, "post1", "t3_post1"):
+        root = observe(root_parent)
+        assert root["failed"] is False
+        assert root["frame_candidates"] == ["000"]
+
+    known = observe("t1_c2")
+    assert known["failed"] is False
+    assert known["frame_candidates"] == ["100"]
+
+    for unknown in ("t1_absent", "t1_other_post", "", 42, "garbage"):
+        result = observe(unknown)
+        assert result["failed"] is True
+        assert result["frame_candidates"] == []
+        assert result["error"] == "parent_not_in_snapshot"
+
+    # The old single-comment helper retains its historical root fallback.
+    assert comment_selection_index(post, "t1_absent") == 0
 
 
 def test_locate_sender_stego_comment():
@@ -344,6 +377,31 @@ def test_receiver_decode_payload_uses_sender_audit_index_when_semantic_decode_dr
     assert info["semantic_decoded_angle_index"] == alt_idx
 
 
+def test_receiver_single_comment_recovery_fails_closed_without_sender_audit():
+    post = {
+        "id": "recv-no-audit",
+        "title": "title",
+        "selftext": "",
+        "url": "https://example.com/article",
+        "comments": [],
+        "angles": [
+            {"source_quote": "quote a", "tangent": "tangent a", "category": "cat a"},
+            {"source_quote": "quote b", "tangent": "tangent b", "category": "cat b"},
+            {"source_quote": "quote c", "tangent": "tangent c", "category": "cat c"},
+        ],
+    }
+    rp = ReceiverPipeline()
+    rp.decode.decode = lambda **kwargs: 0
+
+    with pytest.raises(RuntimeError, match="Independent single-comment recovery is unavailable"):
+        rp.decode_payload(
+            stego_text="observed reply text",
+            rebuilt_post=post,
+            pre_sender_post=post,
+            nested_angles=nested_angles_from_post(post),
+        )
+
+
 def test_receiver_run_multi_frame_recovers_ordered_payload():
     sender = StegoPipeline.__new__(StegoPipeline)
 
@@ -397,6 +455,49 @@ def test_receiver_run_multi_frame_recovers_ordered_payload():
     assert out["frame_count"] >= 3
 
 
+def test_multi_frame_oppression_recovery_without_sender_private_metadata(monkeypatch):
+    monkeypatch.setenv("WORKFLOW_PAYLOAD_TRANSFORM", "plain")
+    monkeypatch.setenv("WORKFLOW_CONTEXT_SAMPLER", "post_level_v1")
+    payload = "Meet me at the station at noon!"
+    posts = [
+        {
+            "id": f"op{index}",
+            "selftext": "A " * 200 + payload,
+            "comments": [
+                {"id": f"op{index}c{j}", "author": "reader", "body": "public text"}
+                for j in range(3)
+            ],
+            "angles": [
+                {"source_quote": "q", "tangent": f"angle{j}", "category": "c"} for j in range(16)
+            ],
+        }
+        for index in range(12)
+    ]
+    sender = StegoPipeline.__new__(StegoPipeline)
+    sender.encode_binary_selection_bits = lambda bits, post, **kwargs: {
+        "succeeded": True,
+        "stego_text": f"angle{int(bits[-4:], 2)}",
+    }
+    encoded = sender.encode_payload_frames(payload, posts, max_frames_per_post=2)
+    assert encoded["succeeded"] is True
+    assert encoded["prepared_payload"]["compression"]["codec"] == "oppression_node_v1"
+    assert encoded["frame_count"] * 6 < len(payload.encode("utf-8")) * 8
+    receiver = ReceiverPipeline()
+    receiver.decode.decode = lambda **kwargs: int(kwargs["stego_text"].removeprefix("angle"))
+    # Only public snapshots, carrier text, and agreed frame order reach the receiver.
+    for post in encoded["posts"]:
+        for comment in post["comments"]:
+            assert "sender_audit" not in comment
+    recovered = receiver.run_multi_frame(
+        list(reversed(encoded["posts"])),
+        "sender",
+        ordered_frame_refs=encoded["ordered_frame_refs"],
+        payload_transform="plain",
+    )
+    assert recovered["succeeded"] is True
+    assert recovered["payload"] == payload
+
+
 def test_receiver_multi_frame_rejects_invalid_ordered_reference():
     receiver = ReceiverPipeline.__new__(ReceiverPipeline)
     receiver._collect_multi_frame_frames = lambda *args: [
@@ -409,3 +510,46 @@ def test_receiver_multi_frame_rejects_invalid_ordered_reference():
 
     assert out["succeeded"] is False
     assert out["error"] == "Could not reconstruct a valid compact multi-frame payload"
+
+
+def test_receiver_multi_frame_rejects_payload_bit_corruption():
+    from workflows.utils.stego_codec import (
+        build_multi_frame_stream,
+        to_binary_utf8,
+    )
+
+    payload_bits = "0" + to_binary_utf8("A")
+    stream = build_multi_frame_stream(payload_bits, frame_count=1)["stream_bits"]
+    changed = stream[:-33] + ("1" if stream[-33] == "0" else "0") + stream[-32:]
+    receiver = ReceiverPipeline.__new__(ReceiverPipeline)
+    receiver._collect_multi_frame_frames = lambda *args: [
+        {"post_id": "p1", "frame_candidates": [changed], "failed": False}
+    ]
+
+    out = receiver.run_multi_frame([], "sender", ordered_frame_refs=[], payload_transform="plain")
+
+    assert out["succeeded"] is False
+    assert out["payload"] is None
+    assert out["error"] == "Multi-frame payload integrity check failed"
+    assert out["recovery_meta"]["integrity_status"] == "failed"
+    assert out["recovery_meta"]["protocol"] == "multi_frame_crc32_v2"
+
+
+def test_receiver_multi_frame_reports_checksum_overhead_and_verification():
+    from workflows.utils.stego_codec import build_multi_frame_stream, to_binary_utf8
+
+    stream = build_multi_frame_stream("0" + to_binary_utf8("A"), frame_count=1)["stream_bits"]
+    receiver = ReceiverPipeline.__new__(ReceiverPipeline)
+    receiver._collect_multi_frame_frames = lambda *args: [
+        {"post_id": "p1", "frame_candidates": [stream], "failed": False}
+    ]
+
+    out = receiver.run_multi_frame([], "sender", ordered_frame_refs=[], payload_transform="plain")
+
+    assert out["succeeded"] is True
+    assert out["payload"] == "A"
+    assert out["recovery_meta"]["integrity_verified"] is True
+    assert out["recovery_meta"]["integrity_bits"] == 32
+    assert out["recovery_meta"]["protocol_overhead_bits"] == len(stream) - len(
+        "0" + to_binary_utf8("A")
+    )

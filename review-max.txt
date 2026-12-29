@@ -1,0 +1,7 @@
+Found three high-confidence correctness issues:
+
+- [scripts/run_publication_benchmark.py:186](C:\Users\ASUS\codex-stego-review\scripts\run_publication_benchmark.py:186) — `max_capacity` for `our_method` chooses the largest payload that merely *plans* successfully. It does not require actual encoding, receiver recovery, or the generated-word budget to pass, and never falls back to a smaller payload. Thus it can report a failed maximum even when a smaller verified payload fits.
+
+- [scripts/run_publication_benchmark.py:277](C:\Users\ASUS\codex-stego-review\scripts\run_publication_benchmark.py:277) — ZLG `max_capacity` always evaluates one probe/carrier, while `our_method` capacity is allowed up to `--max-carriers` frames. The same argument therefore means different capacity domains across methods, invalidating the max-capacity comparison.
+
+- [scripts/run_publication_benchmark.py:115](C:\Users\ASUS\codex-stego-review\scripts\run_publication_benchmark.py:115) — the run signature records only the ZLG URL, not the external server/model/version/configuration. Results can be resumed and combined under the same signature after the server behavior changes, breaking provenance/reproducibility.

@@ -35,6 +35,21 @@ def test_decode_returns_none_when_no_angles():
     assert pipeline.decode("stego", []) is None
 
 
+def test_first_ranked_index_shares_the_classifier_shortlist_without_model_calls():
+    angles = [
+        {"source_quote": "trucks", "tangent": "traffic"},
+        {"source_quote": "solar panels", "tangent": "solar power"},
+    ]
+    results = [{"object": angle, "score": 0.6} for angle in angles]
+    search = SimpleNamespace(semantic_search=lambda **kwargs: {"results": results})
+    llm = SimpleNamespace(call_llm=lambda **kwargs: pytest.fail("unnecessary model request"))
+    pipeline = DecodePipeline(backend=search, llm=llm)
+    assert pipeline.first_ranked_index("solar power", angles) == 1
+    assert pipeline.first_ranked_index("anything", []) is None
+    results.clear()
+    assert pipeline.first_ranked_index("solar power", angles) is None
+
+
 def test_decode_prefers_labeled_idx_in_verbose_response():
     """Prose may contain other digits; idx: N should win."""
     angles = [

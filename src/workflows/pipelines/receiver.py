@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any, cast
 
 from loguru import logger
@@ -18,27 +19,37 @@ from workflows.pipelines.data_load import DataLoadPipeline
 from workflows.pipelines.decode import DecodePipeline
 from workflows.pipelines.gen_angles import GenAnglesPipeline
 from workflows.pipelines.research import ResearchPipeline
+from workflows.pipelines.stego_comment_tree import author_matches as _author_matches
+from workflows.pipelines.stego_comment_tree import (
+    build_pre_sender_post_all as build_pre_sender_post_all,
+)
+from workflows.pipelines.transport import (
+    assemble_messages,
+    observe_messages,
+    receive_semantic_first,
+)
 from workflows.utils.protocol_utils import (
     angle_signature as _angle_signature,
 )
 from workflows.utils.protocol_utils import stable_hash, text_preview
 from workflows.utils.stego_codec import (
-    MULTI_FRAME_MAGIC,
-    MULTI_FRAME_VERSION,
-    bits_crc32,
+    MULTI_FRAME_CRC_BITS,
+    MULTI_FRAME_PREFIXES,
     build_dictionary,
     build_dictionary_report,
     build_shared_payload_dictionary,
     decode_elias_gamma,
     decompress_after_embed_prefix,
     flatten_nested_angles,
+    inspect_multi_frame_stream,
+    multi_frame_text_crc,
     observed_comment_selection_index,
-    parse_multi_frame_stream,
     recover_payload_with_compressed_full,
     recoverable_frame_bit_candidates_from_observations,
     unprotect_payload,
 )
 from workflows.utils.text_utils import flatten_comments
+from workflows.utils.transport_codec import DEFAULT_TRANSPORT_PROFILE, TransportProfile
 
 _RECEIVER_LOG = logger.bind(component="ReceiverPipeline")
 
@@ -52,17 +63,6 @@ def _emit(cb: ProgressCb, event: str, payload: dict[str, Any]) -> None:
         cb(event, payload)
     except Exception:
         return
-
-
-def _author_matches(comment: dict[str, Any], sender_user_id: str) -> bool:
-    uid = sender_user_id.strip()
-    if not uid:
-        return False
-    author = comment.get("author")
-    if isinstance(author, str) and author.strip() == uid:
-        return True
-    author_id = comment.get("author_id")
-    return bool(isinstance(author_id, str) and author_id.strip() == uid)
 
 
 def locate_sender_stego_comment(post: dict[str, Any], sender_user_id: str) -> dict[str, Any] | None:
@@ -115,27 +115,6 @@ def build_pre_sender_post(post: dict[str, Any], sender_comment_id: str) -> dict[
         raise ValueError(f"Comment id {sender_comment_id!r} not found in post tree")
     clone["comments"] = new_comments
     return clone
-
-
-def build_pre_sender_post_all(post: dict[str, Any], sender_user_id: str) -> dict[str, Any]:
-    clone = dict(post)
-    clone["comments"] = _remove_sender_comments(post.get("comments", []), sender_user_id)
-    return clone
-
-
-def _remove_sender_comments(comments: Any, sender_user_id: str) -> list[dict[str, Any]]:
-    if not isinstance(comments, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for raw in comments:
-        if not isinstance(raw, dict):
-            continue
-        if _author_matches(raw, sender_user_id):
-            continue
-        node = dict(raw)
-        node["replies"] = _remove_sender_comments(raw.get("replies", []), sender_user_id)
-        out.append(node)
-    return out
 
 
 def nested_angles_from_post(post: dict[str, Any]) -> list[list[dict[str, Any]]]:
@@ -364,7 +343,15 @@ def _frame_observation(
     }
 
 
-def _recover_multi_frame_stream(frames: list[dict[str, Any]]) -> tuple[str | None, bool]:
+def _recover_multi_frame_stream(
+    frames: list[dict[str, Any]],
+) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    # Lossless frames have one candidate. Validate the complete stream once.
+    if frames and all(len(frame.get("frame_candidates", [])) == 1 for frame in frames):
+        stream = "".join(frame["frame_candidates"][0] for frame in frames)
+        parsed, failed_protocol = inspect_multi_frame_stream(stream, len(frames))
+        return stream if parsed else None, parsed, failed_protocol
+
     streams = [""]
     for frame in frames:
         next_streams = [
@@ -375,51 +362,30 @@ def _recover_multi_frame_stream(frames: list[dict[str, Any]]) -> tuple[str | Non
         ]
         streams = list(dict.fromkeys(next_streams))[:65536]
         if not streams:
-            return None, False
-    valid_streams = [
-        stream for stream in streams if parse_multi_frame_stream(stream, len(frames)) is not None
-    ]
-    integrity_failure = any(
-        stream.startswith(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION)
-        and _multi_frame_checksum_invalid(stream, len(frames))
-        for stream in streams
-    )
-    payloads = {
-        parsed["payload_bits"]
-        for stream in valid_streams
-        if (parsed := parse_multi_frame_stream(stream, len(frames))) is not None
-    }
-    return (valid_streams[0], False) if len(payloads) == 1 else (None, integrity_failure)
-
-
-def _multi_frame_checksum_invalid(stream: str, expected_frame_count: int) -> bool:
-    """Distinguish a damaged CRC stream from malformed framing."""
-    parsed = parse_multi_frame_stream(stream, expected_frame_count)
-    if parsed is not None:
-        return False
-    offset = len(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION)
-    count = decode_elias_gamma(stream, offset)
-    if count is None or count[0] != expected_frame_count:
-        return False
-    length = decode_elias_gamma(stream, count[1])
-    if length is None:
-        return False
-    payload_len, payload_start = length
-    payload_end = payload_start + payload_len
-    checksum_end = payload_end + 32
-    if checksum_end > len(stream) or set(stream[checksum_end:]) - {"0"}:
-        return False
-    expected = format(bits_crc32(stream[payload_start:payload_end]), "032b")
-    return stream[payload_end:checksum_end] != expected
+            return None, None, None
+    valid: dict[tuple[str, str, str | None], tuple[str, dict[str, Any]]] = {}
+    failure = None
+    for stream in streams:
+        parsed, failed_protocol = inspect_multi_frame_stream(stream, len(frames))
+        if parsed is None:
+            failure = failure or failed_protocol
+            continue
+        key = (parsed["protocol"], parsed["payload_bits"], parsed["text_crc"])
+        valid.setdefault(key, (stream, parsed))
+        if len(valid) > 1:
+            return None, None, None
+    if not valid:
+        return None, None, failure
+    stream, parsed = next(iter(valid.values()))
+    return stream, parsed, None
 
 
 def _compact_prefix_is_valid(stream: str, expected_frame_count: int) -> bool:
     """Reject candidates once their self-delimiting control prefix is known."""
-    version_prefix = MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION
-    if len(stream) < len(version_prefix) and version_prefix.startswith(stream):
+    if any(prefix.startswith(stream) for prefix in MULTI_FRAME_PREFIXES):
         return True
-    versioned = stream.startswith(version_prefix)
-    offset = len(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION) if versioned else 0
+    versioned = stream.startswith(MULTI_FRAME_PREFIXES)
+    offset = len(MULTI_FRAME_PREFIXES[0]) if versioned else 0
     count = decode_elias_gamma(stream, offset)
     if count is None:
         return True
@@ -431,12 +397,16 @@ def _compact_prefix_is_valid(stream: str, expected_frame_count: int) -> bool:
         return True
     payload_bit_length, payload_start = length
     payload_end = payload_start + payload_bit_length
-    payload_end += 32 if versioned else 0
+    payload_end += MULTI_FRAME_CRC_BITS if versioned else 0
     return len(stream) <= payload_end or set(stream[payload_end:]) <= {"0"}
 
 
 def _multi_frame_failure(
-    frames: list[dict[str, Any]], valid_frames: list[dict[str, Any]]
+    frames: list[dict[str, Any]],
+    valid_frames: list[dict[str, Any]],
+    *,
+    protocol: str | None = None,
+    reason: str = "Could not reconstruct a valid compact multi-frame payload",
 ) -> dict[str, Any]:
     return {
         "succeeded": False,
@@ -449,9 +419,11 @@ def _multi_frame_failure(
             "decoded_frames": len(valid_frames),
             "failed_frames": sum(bool(frame.get("failed")) for frame in frames),
             "ordering_source": "caller_supplied_frame_order",
-            "protocol": "multi_frame_count_length_v1",
+            "protocol": protocol or "multi_frame_count_length_v1",
+            "integrity_status": "failed" if protocol else "unverified",
+            "integrity_verified": False,
         },
-        "error": "Could not reconstruct a valid compact multi-frame payload",
+        "error": reason,
     }
 
 
@@ -464,6 +436,12 @@ def _multi_frame_success(
     framed_bits: str,
     parsed: dict[str, Any],
 ) -> dict[str, Any]:
+    # Older, valid pointer streams checked only the references, not their meaning.
+    verified = parsed["integrity_verified"]
+    status = "verified" if verified else "missing"
+    if verified and parsed["payload_bits"].startswith("1") and parsed["text_crc"] is None:
+        verified = False
+        status = "encoded_bits_only"
     return {
         "succeeded": True,
         "payload": payload,
@@ -476,8 +454,9 @@ def _multi_frame_success(
             "failed_frames": sum(bool(frame.get("failed")) for frame in frames),
             "ordering_source": "caller_supplied_frame_order",
             "protocol": parsed["protocol"],
-            "integrity_status": "verified" if parsed["integrity_verified"] else "missing",
-            "integrity_verified": parsed["integrity_verified"],
+            "integrity_status": status,
+            "integrity_verified": verified,
+            "bitstream_integrity_verified": parsed["integrity_verified"],
             "integrity_bits": len(parsed["integrity_bits"]),
             "protocol_overhead_bits": parsed["protocol_overhead_bits"],
             "payload_transform": payload_transform,
@@ -696,14 +675,37 @@ class ReceiverPipeline:
         posts: list[dict[str, Any]],
         sender_user_id: str,
         ordered_frame_refs: list[dict[str, str]],
+        strict_decode: bool = False,
     ) -> list[dict[str, Any]]:
-        posts_by_id = {str(post.get("id")): (index, post) for index, post in enumerate(posts)}
+        posts_by_id: dict[str, int | None] = {}
+        for index, post in enumerate(posts):
+            pid = str(post.get("id") or "")
+            if pid:
+                posts_by_id[pid] = index if pid not in posts_by_id else None
+        contextual = get_workflow_context_sampler() == "context_weighted_v2"
+
+        # The planner uses consecutive slots on each post. Keep only the
+        # current snapshot and reject ambiguous public comment IDs.
+        @lru_cache(maxsize=1)
+        def snapshot(
+            index: int,
+        ) -> tuple[dict[str, dict[str, Any] | None], dict[str, Any], list[dict[str, Any]]]:
+            post = posts[index]
+            comments: dict[str, dict[str, Any] | None] = {}
+            for item in flatten_comments(post.get("comments") or []):
+                cid = str(item.get("id") or "")
+                if cid:
+                    comments[cid] = item if cid not in comments else None
+            context = build_pre_sender_post_all(post, sender_user_id)
+            return comments, context, [] if contextual else flatten_nested_angles(context)
+
         frames: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for ref in ordered_frame_refs:
             post_id, comment_id = str(ref.get("post_id", "")), str(ref.get("comment_id", ""))
             key = (post_id, comment_id)
-            if key in seen or post_id not in posts_by_id:
+            post_index = posts_by_id.get(post_id)
+            if key in seen or post_index is None:
                 frames.append(
                     {
                         "post_id": post_id,
@@ -714,15 +716,9 @@ class ReceiverPipeline:
                 )
                 continue
             seen.add(key)
-            post_index, post = posts_by_id[post_id]
-            comment = next(
-                (
-                    item
-                    for item in flatten_comments(post.get("comments", []))
-                    if str(item.get("id")) == comment_id
-                ),
-                None,
-            )
+            post = posts[post_index]
+            comments, context, angles = snapshot(post_index)
+            comment = comments.get(comment_id)
             if comment is None or not _author_matches(comment, sender_user_id):
                 frames.append(
                     {
@@ -733,8 +729,7 @@ class ReceiverPipeline:
                     }
                 )
                 continue
-            context = build_pre_sender_post_all(post, sender_user_id)
-            if get_workflow_context_sampler() == "context_weighted_v2":
+            if contextual:
                 context = self.gen_angles.preview_post(
                     context,
                     selected_parent_id=(
@@ -743,10 +738,10 @@ class ReceiverPipeline:
                         else None
                     ),
                 )["post"]
-            angles = flatten_nested_angles(context)
+                angles = flatten_nested_angles(context)
             body = comment.get("body")
             decoded_index = (
-                self.decode.decode(stego_text=body, angles=angles, strict_mode=False)
+                self.decode.decode(stego_text=body, angles=angles, strict_mode=strict_decode)
                 if isinstance(body, str) and body.strip()
                 else None
             )
@@ -755,6 +750,39 @@ class ReceiverPipeline:
             )
         return frames
 
+    def run_messages(
+        self,
+        posts: list[dict[str, Any]],
+        sender_user_id: str,
+        *,
+        profile: TransportProfile = DEFAULT_TRANSPORT_PROFILE,
+        payload_transform: str | None = None,
+        post_roster: list[str] | None = None,
+        source_posts: list[dict[str, Any]] | None = None,
+        semantic_first: bool = False,
+    ) -> dict[str, Any]:
+        """Discover streams in the live feed using optional original public contexts."""
+        if semantic_first:
+            return receive_semantic_first(
+                self.decode.first_ranked_index,
+                self.decode.decode,
+                posts,
+                sender_user_id,
+                profile,
+                payload_transform=payload_transform,
+                post_roster=post_roster,
+                source_posts=source_posts,
+            )
+        observed = observe_messages(
+            self.decode.decode,
+            posts,
+            sender_user_id,
+            profile,
+            post_roster=post_roster,
+            source_posts=source_posts,
+        )
+        return assemble_messages(observed, profile, payload_transform)
+
     def run_multi_frame(
         self,
         posts_or_profile_feed: list[dict[str, Any]],
@@ -762,27 +790,26 @@ class ReceiverPipeline:
         *,
         ordered_frame_refs: list[dict[str, str]],
         payload_transform: str | None = None,
+        strict_decode: bool = False,
         on_progress: ProgressCb = None,
     ) -> dict[str, Any]:
         del on_progress
         ordered_frames = self._collect_multi_frame_frames(
-            posts_or_profile_feed, sender_user_id, ordered_frame_refs
+            posts_or_profile_feed, sender_user_id, ordered_frame_refs, strict_decode
         )
         valid_frames = [frame for frame in ordered_frames if not frame.get("failed")]
         if len(valid_frames) != len(ordered_frames) or not valid_frames:
             return _multi_frame_failure(ordered_frames, valid_frames)
-        framed_bits, integrity_failure = _recover_multi_frame_stream(valid_frames)
+        framed_bits, parsed, failed_protocol = _recover_multi_frame_stream(valid_frames)
         resolved_transform = payload_transform or get_workflow_payload_transform()
-        if framed_bits is None:
-            if integrity_failure:
-                failure = _multi_frame_failure(ordered_frames, valid_frames)
-                failure["error"] = "Multi-frame payload integrity check failed"
-                failure["recovery_meta"]["protocol"] = "multi_frame_crc32_v2"
-                failure["recovery_meta"]["integrity_status"] = "failed"
-                return failure
-            return _multi_frame_failure(ordered_frames, valid_frames)
-        parsed = parse_multi_frame_stream(framed_bits, len(valid_frames))
-        if parsed is None:
+        if framed_bits is None or parsed is None:
+            if failed_protocol:
+                return _multi_frame_failure(
+                    ordered_frames,
+                    valid_frames,
+                    protocol=failed_protocol,
+                    reason="Multi-frame payload integrity check failed",
+                )
             return _multi_frame_failure(ordered_frames, valid_frames)
         dictionary = (
             build_shared_payload_dictionary(
@@ -791,8 +818,20 @@ class ReceiverPipeline:
             if str(parsed["payload_bits"]).startswith("1")
             else []
         )
-        protected_payload = _recover_protected_payload_from_bits(parsed["payload_bits"], dictionary)
-        payload = _decode_configured_payload(protected_payload, resolved_transform)
+        try:
+            protected_payload = _recover_protected_payload_from_bits(
+                parsed["payload_bits"], dictionary
+            )
+            if (
+                parsed["text_crc"] is not None
+                and multi_frame_text_crc(protected_payload) != parsed["text_crc"]
+            ):
+                raise RuntimeError("Multi-frame dictionary text integrity check failed")
+            payload = _decode_configured_payload(protected_payload, resolved_transform)
+        except (RuntimeError, ValueError) as exc:
+            return _multi_frame_failure(
+                ordered_frames, valid_frames, protocol=parsed["protocol"], reason=str(exc)
+            )
         return _multi_frame_success(
             ordered_frames,
             valid_frames,

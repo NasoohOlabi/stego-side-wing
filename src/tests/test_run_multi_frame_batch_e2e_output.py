@@ -175,6 +175,8 @@ def test_failed_receiver_recovery_does_not_count_as_sample_success(tmp_path):
             payload="hi",
             max_frames_per_post=3,
             max_retries=0,
+            ranked_validation=True,
+            strict_decode=True,
             skip_receiver_decode=False,
         ),
         0,

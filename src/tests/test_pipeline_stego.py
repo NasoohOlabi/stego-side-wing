@@ -5,6 +5,7 @@ import pytest
 from workflows.pipelines import stego
 from workflows.pipelines.stego import StegoPipeline
 from workflows.pipelines.stego_candidates import StegoCandidateEngine
+from workflows.utils.comment_overlap import CommentIndex
 from workflows.utils.output_results_shape import n8n_save_object_body
 from workflows.utils.stego_codec import extract_invisible_payload
 
@@ -41,6 +42,20 @@ def test_stego_comment_strings_from_parsed_requires_three_strings() -> None:
     assert stego._stego_comment_strings_from_parsed(["a", "b", "c", "d"]) is None
     assert stego._stego_comment_strings_from_parsed({"texts": ["x", "y", "z"]}) == ["x", "y", "z"]
     assert stego._stego_comment_strings_from_parsed({"texts": ["x", "y"]}) is None
+    assert stego._stego_comment_strings_from_parsed({"replies": ["x", "y", "z"]}) == ["x", "y", "z"]
+    assert stego._stego_comment_strings_from_parsed({"replies": ["x", "y"]}) is None
+    assert stego._stego_comment_strings_from_parsed({"candidates": ["x", "y", "z"]}) == [
+        "x",
+        "y",
+        "z",
+    ]
+    assert stego._stego_comment_strings_from_parsed({"candidate_replies": ["x", "y", "z"]}) == [
+        "x",
+        "y",
+        "z",
+    ]
+    assert stego._stego_comment_strings_from_parsed(["x", None, "y", "z"]) is None
+    assert stego._stego_comment_strings_from_parsed(["x", " ", "y"]) is None
 
 
 def test_candidate_generation_never_invents_an_anchor_reply() -> None:
@@ -620,6 +635,80 @@ def test_evaluate_candidate_groups_prefers_context_safe_exact_match():
 
     assert result["succeeded"] is True
     assert result["accepted_candidate"]["group_index"] == 1
+
+
+@pytest.mark.parametrize("target", [None, "first", "best", "both"])
+def test_ranked_validation_keeps_the_first_exact_context_safe_winner(monkeypatch, target):
+    pipeline = StegoPipeline.__new__(StegoPipeline)
+    calls = []
+
+    def decode(text, strict_mode, **kwargs):
+        calls.append((text, strict_mode))
+        if text == "rejected":
+            return 0, 1
+        if text == "ambiguous":
+            return (None if strict_mode else 0), 1
+        return (0 if target in (text, "both") else 1), 1
+
+    def gate(text, **kwargs):
+        return {
+            "passes": text != "rejected",
+            "reasons": [],
+            "unsupported_tokens": ["extra"] if text == "first" else [],
+        }
+
+    monkeypatch.setattr("workflows.pipelines.stego_candidates.contextuality_gate", gate)
+    pipeline._decode_candidate = decode
+    inputs = {
+        "encoded_results": [{"texts": ["first", "rejected"]}, {"texts": ["ambiguous", "best"]}],
+        "tangents_db": [{"idx": 0}, {"idx": 1}],
+        "selected_angle": {"idx": 0},
+        "post_augmentation": {},
+    }
+    exhaustive = pipeline._evaluate_candidate_groups(**inputs)
+    calls.clear()
+    ranked = pipeline._evaluate_candidate_groups(**inputs, ranked=True)
+    assert ranked["accepted_candidate"] == exhaustive["accepted_candidate"]
+    assert all(strict for _, strict in calls)
+    assert "rejected" not in [text for text, _ in calls]
+    assert len(calls) == (2 if target in ("best", "both") else 3)
+    assert ranked["validationDetails"]["skipped_candidates"] == 4 - len(calls)
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+def test_source_reuse_filter_preserves_draft_indices_and_skips_copies(monkeypatch, ranked):
+    pipeline = StegoPipeline.__new__(StegoPipeline)
+    calls = []
+
+    def decode(text, **kwargs):
+        calls.append(text)
+        return 0, 1
+
+    def gate(text, **kwargs):
+        return {"passes": True, "reasons": [], "unsupported_tokens": []}
+
+    monkeypatch.setattr("workflows.pipelines.stego_candidates.contextuality_gate", gate)
+    pipeline._decode_candidate = decode
+    phrase = "One two three four five six seven eight"
+    texts = ["YES!", f"My vote is {phrase}.", "New answer."]
+    inputs = {
+        "encoded_results": [{"texts": texts}],
+        "tangents_db": [{"idx": 0}],
+        "selected_angle": {"idx": 0},
+        "post_augmentation": {},
+        "ranked": ranked,
+        "source_comments": CommentIndex(["yes", phrase]),
+    }
+    filtered = pipeline._evaluate_candidate_groups(**inputs)
+    assert filtered["accepted_candidate"]["candidate_index"] == 2
+    assert filtered["validationDetails"]["source_matches"] == 2
+    assert calls == ["New answer."]
+    calls.clear()
+    inputs["source_comments"] = CommentIndex(texts)
+    assert not pipeline._evaluate_candidate_groups(**inputs)["succeeded"]
+    assert not calls
+    inputs["source_comments"] = None
+    assert pipeline._evaluate_candidate_groups(**inputs)["accepted_candidate"]["text"] == "YES!"
 
 
 def test_decode_rerank_promotes_lexically_grounded_candidate():

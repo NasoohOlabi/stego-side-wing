@@ -201,14 +201,45 @@ def _source_category(source: str) -> str:
     return "Reference Material"
 
 
+_URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INDENTED_CODE_RE = re.compile(r"^(?:    |\t)\S")
+_WORD_RE = re.compile(r"[A-Za-z]+")
+_CODE_SYNTAX_RE = re.compile(r"[{}()\[\];=<>/\\|`~*+]")
+
+
+def _is_anchorable_sentence(sentence: str) -> bool:
+    """Reject bare URLs, code-only lines, and short fragments that cannot anchor a reply."""
+    if not (24 <= len(sentence) <= 220):
+        return False
+    without_urls = _URL_RE.sub(" ", sentence).strip()
+    if len(without_urls) < 20:
+        return False
+    words = _WORD_RE.findall(without_urls)
+    if len(words) < 4:
+        return False
+    compact = re.sub(r"\s+", "", without_urls)
+    if compact and (len(_CODE_SYNTAX_RE.findall(compact)) / len(compact)) > 0.15 and len(words) < 8:
+        return False
+    return not (sentence.rstrip().endswith((";", "{", "}")) and len(words) < 8)
+
+
 def _sentence_candidates(text: str) -> list[str]:
-    chunks = re.split(r"(?<=[.!?])\s+|\n+", text)
+    without_fences = _CODE_FENCE_RE.sub("\n", text)
+    prose_lines = [
+        line for line in without_fences.splitlines() if not _INDENTED_CODE_RE.match(line)
+    ]
+    prose = "\n".join(prose_lines)
+    chunks = re.split(r"(?<=[.!?])\s+|\n+", prose)
     cleaned: list[str] = []
     for chunk in chunks:
-        sentence = " ".join(chunk.split()).strip(" -")
-        if 24 <= len(sentence) <= 220:
+        sentence = " ".join(chunk.split()).lstrip("> ").strip(" -")
+        if _is_anchorable_sentence(sentence):
             cleaned.append(sentence)
-    return cleaned or ([" ".join(text.split())[:220].strip()] if text.strip() else [])
+    if cleaned:
+        return cleaned
+    fallback = " ".join(prose.split()).lstrip("> ")[:220].strip(" -")
+    return [fallback] if _is_anchorable_sentence(fallback) else []
 
 
 def _entry_to_angles(entry: dict[str, Any], source_document: int) -> list[dict[str, Any]]:

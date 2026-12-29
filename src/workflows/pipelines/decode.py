@@ -234,6 +234,111 @@ class DecodePipeline:
         indices = lookup.get(_angle_signature(target), [])
         return indices[0] if indices else None
 
+    def _map_candidates(
+        self, results: list[Any], angles: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        lookup: dict[tuple[str, str, str], list[int]] = {}
+        for idx, angle in enumerate(angles):
+            lookup.setdefault(_angle_signature(angle), []).append(idx)
+
+        top_candidates: list[dict[str, Any]] = []
+        unmapped_semantic = 0
+        duplicate_semantic = 0
+        mapped_indices: set[int] = set()
+        for rank, result in enumerate(results, start=1):
+            if not isinstance(result, dict):
+                unmapped_semantic += 1
+                continue
+            obj = result.get("object", {})
+            if not isinstance(obj, dict):
+                unmapped_semantic += 1
+                continue
+            mapped_idx = self._find_angle_index(obj, lookup)
+            if mapped_idx is None:
+                unmapped_semantic += 1
+                continue
+            if mapped_idx in mapped_indices:
+                duplicate_semantic += 1
+                continue
+            mapped_indices.add(mapped_idx)
+            top_candidates.append(
+                {
+                    "rank": rank,
+                    "index": mapped_idx,
+                    "score": result.get("score"),
+                    "angle": angles[mapped_idx],
+                    "tangent": str(obj.get("tangent", ""))[:140],
+                }
+            )
+        return top_candidates, unmapped_semantic, duplicate_semantic
+
+    def _ranked_candidates(
+        self, stego_text: str, angles: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        semantic_top_n = get_workflow_decode_semantic_top_n()
+        semantic_pool_n = min(len(angles), max(semantic_top_n, 120))
+        search_result = self.backend.semantic_search(
+            text=stego_text,
+            objects=angles,
+            n=semantic_pool_n,
+        )
+
+        results = search_result.get("results", [])
+        if not isinstance(results, list) or not results:
+            self._log.warning(
+                "decode_semantic_no_matches",
+                log_area="semantic",
+                semantic_event="no_matches",
+            )
+            return []
+
+        top_candidates, unmapped_semantic, duplicate_semantic = self._map_candidates(
+            results[:semantic_pool_n], angles
+        )
+        if not top_candidates:
+            self._log.warning(
+                "decode_semantic_no_candidate_map",
+                log_area="semantic",
+                semantic_event="no_candidate_map",
+            )
+            return []
+
+        top_candidates = _rerank_decode_candidates(
+            stego_text=stego_text,
+            candidates=top_candidates,
+            limit=semantic_top_n,
+        )
+        allowed_indices = {c["index"] for c in top_candidates}
+        allowed_sorted = ",".join(str(x) for x in sorted(allowed_indices))
+        self._log.info(
+            "decode_semantic_candidate_diagnostics",
+            log_area="semantic",
+            semantic_event="candidate_diagnostics",
+            results_returned=len(results),
+            results_scanned=min(len(results), semantic_pool_n),
+            semantic_pool_n=semantic_pool_n,
+            top_candidates_count=len(top_candidates),
+            unmapped_semantic_count=unmapped_semantic,
+            duplicate_semantic_count=duplicate_semantic,
+            labeled_for_prompt_count=len(top_candidates),
+            allowed_indices=allowed_sorted,
+            top1_index=top_candidates[0]["index"],
+            top1_combined_score=top_candidates[0].get("combined_score"),
+            top1_lexical_score=top_candidates[0].get("lexical_score"),
+        )
+        return top_candidates
+
+    def first_ranked_index(self, stego_text: str, angles: list[dict[str, Any]]) -> int | None:
+        """Return the first semantic and lexical match without calling the LLM."""
+        if not angles:
+            return None
+        try:
+            ranked = self._ranked_candidates(stego_text, angles)
+            return int(ranked[0]["index"]) if ranked else None
+        except Exception as exc:
+            self._log.exception("decode_ranking_failed", log_area="error")
+            raise DecodeUnexpectedError(str(exc)) from exc
+
     def decode(
         self,
         stego_text: str,
@@ -272,70 +377,9 @@ class DecodePipeline:
                 few_shots_count=len(few_shots or []),
             )
 
-            semantic_top_n = get_workflow_decode_semantic_top_n()
-            semantic_pool_n = min(len(angles), max(semantic_top_n, 120))
-            search_result = self.backend.semantic_search(
-                text=stego_text,
-                objects=angles,
-                n=semantic_pool_n,
-            )
-
-            results = search_result.get("results", [])
-            if not isinstance(results, list) or not results:
-                self._log.warning(
-                    "decode_semantic_no_matches",
-                    log_area="semantic",
-                    semantic_event="no_matches",
-                )
-                return None
-
-            lookup: dict[tuple[str, str, str], list[int]] = {}
-            for idx, angle in enumerate(angles):
-                lookup.setdefault(_angle_signature(angle), []).append(idx)
-
-            top_candidates: list[dict[str, Any]] = []
-            unmapped_semantic = 0
-            duplicate_semantic = 0
-            mapped_indices: set[int] = set()
-            for rank, result in enumerate(results[:semantic_pool_n], start=1):
-                if not isinstance(result, dict):
-                    unmapped_semantic += 1
-                    continue
-                obj = result.get("object", {})
-                if not isinstance(obj, dict):
-                    unmapped_semantic += 1
-                    continue
-                mapped_idx = self._find_angle_index(obj, lookup)
-                if mapped_idx is None:
-                    unmapped_semantic += 1
-                    continue
-                if mapped_idx in mapped_indices:
-                    duplicate_semantic += 1
-                    continue
-                mapped_indices.add(mapped_idx)
-                top_candidates.append(
-                    {
-                        "rank": rank,
-                        "index": mapped_idx,
-                        "score": result.get("score"),
-                        "angle": angles[mapped_idx],
-                        "tangent": str(obj.get("tangent", ""))[:140],
-                    }
-                )
-
+            top_candidates = self._ranked_candidates(stego_text, angles)
             if not top_candidates:
-                self._log.warning(
-                    "decode_semantic_no_candidate_map",
-                    log_area="semantic",
-                    semantic_event="no_candidate_map",
-                )
                 return None
-
-            top_candidates = _rerank_decode_candidates(
-                stego_text=stego_text,
-                candidates=top_candidates,
-                limit=semantic_top_n,
-            )
 
             # Build few-shot prompt section.
             few_shot_text = ""
@@ -355,23 +399,6 @@ class DecodePipeline:
                 indent=2,
             )
             allowed_indices = {c["index"] for c in top_candidates}
-            allowed_sorted = ",".join(str(x) for x in sorted(allowed_indices))
-            self._log.info(
-                "decode_semantic_candidate_diagnostics",
-                log_area="semantic",
-                semantic_event="candidate_diagnostics",
-                results_returned=len(results),
-                results_scanned=min(len(results), semantic_pool_n),
-                semantic_pool_n=semantic_pool_n,
-                top_candidates_count=len(top_candidates),
-                unmapped_semantic_count=unmapped_semantic,
-                duplicate_semantic_count=duplicate_semantic,
-                labeled_for_prompt_count=len(labeled),
-                allowed_indices=allowed_sorted,
-                top1_index=top_candidates[0]["index"],
-                top1_combined_score=top_candidates[0].get("combined_score"),
-                top1_lexical_score=top_candidates[0].get("lexical_score"),
-            )
 
             dec = get_prompts().stego_decode
             prompt = dec.user_template.format(

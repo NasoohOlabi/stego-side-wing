@@ -31,22 +31,28 @@ def append_comment_to_tree_with_flag(
 ) -> tuple[list[dict[str, Any]], bool]:
     if not parent_id:
         return [*comments, comment], True
-    out: list[dict[str, Any]] = []
-    inserted = False
-    for raw in comments:
-        node = dict(raw)
-        replies = list(node.get("replies", []) or [])
-        current_id = str(node.get("id", ""))
-        if current_id == parent_id or current_id.split("_", 1)[-1] == parent_id:
-            node["replies"] = [*replies, comment]
-            inserted = True
+    updated = _with_reply(comments, comment, parent_id.removeprefix("t1_"))
+    return (updated, True) if updated is not None else (list(comments), False)
+
+
+def _with_reply(
+    comments: list[dict[str, Any]], comment: dict[str, Any], target: str
+) -> list[dict[str, Any]] | None:
+    """Copy the matching path once, leaving the input tree untouched."""
+    for i, node in enumerate(comments):
+        replies = node.get("replies") or []
+        if target and str(node.get("id") or "").removeprefix("t1_") == target:
+            children = [*replies, comment]
+        elif replies:
+            children = _with_reply(replies, comment, target)
+            if children is None:
+                continue
         else:
-            node["replies"], child_inserted = append_comment_to_tree_with_flag(
-                replies, comment, parent_id
-            )
-            inserted = inserted or child_inserted
-        out.append(node)
-    return (out, True) if inserted else (list(comments), False)
+            continue
+        updated = comments.copy()
+        updated[i] = {**node, "replies": children}
+        return updated
+    return None
 
 
 def planned_parent_id(post_augmentation: PostAugmentation) -> str | None:
@@ -55,3 +61,35 @@ def planned_parent_id(post_augmentation: PostAugmentation) -> str | None:
         return None
     parent_id = chain[-1].get("id")
     return str(parent_id) if isinstance(parent_id, str) and parent_id else None
+
+
+def author_matches(comment: dict[str, Any], sender_user_id: str) -> bool:
+    uid = sender_user_id.strip()
+    if not uid:
+        return False
+    author = comment.get("author")
+    if isinstance(author, str) and author.strip() == uid:
+        return True
+    author_id = comment.get("author_id")
+    return bool(isinstance(author_id, str) and author_id.strip() == uid)
+
+
+def build_pre_sender_post_all(post: dict[str, Any], sender_user_id: str) -> dict[str, Any]:
+    clone = dict(post)
+    clone["comments"] = _remove_sender_comments(post.get("comments", []), sender_user_id)
+    return clone
+
+
+def _remove_sender_comments(comments: Any, sender_user_id: str) -> list[dict[str, Any]]:
+    if not isinstance(comments, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in comments:
+        if not isinstance(raw, dict):
+            continue
+        if author_matches(raw, sender_user_id):
+            continue
+        node = dict(raw)
+        node["replies"] = _remove_sender_comments(raw.get("replies", []), sender_user_id)
+        out.append(node)
+    return out

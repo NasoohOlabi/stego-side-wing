@@ -23,6 +23,7 @@ from workflows.pipelines.gen_search_terms import GenSearchTermsPipeline
 from workflows.pipelines.receiver import ReceiverPipeline
 from workflows.pipelines.research import ResearchPipeline, is_likely_google_quota_error
 from workflows.pipelines.stego import StegoPipeline
+from workflows.pipelines.transport import DEFAULT_SEND_OPTIONS, SendOptions
 from workflows.runner_angles_determinism import evaluate_post as evaluate_angles_determinism_post
 from workflows.runner_orchestration_utils import (
     clear_double_process_claim,
@@ -51,6 +52,7 @@ from workflows.stages import (
 )
 from workflows.utils.capacity_observability import log_workflow_capacity_observation
 from workflows.utils.protocol_utils import stable_hash
+from workflows.utils.transport_codec import DEFAULT_TRANSPORT_PROFILE, TransportProfile
 
 _LOG = logger.bind(component="WorkflowRunner")
 
@@ -1134,6 +1136,40 @@ class WorkflowRunner:
             },
         )
         return result
+
+    def run_multi_message_stego(
+        self,
+        messages: dict[int, str] | list[str],
+        posts: list[dict[str, Any]],
+        *,
+        sender_user_id: str = "sender",
+        profile: TransportProfile = DEFAULT_TRANSPORT_PROFILE,
+        options: SendOptions = DEFAULT_SEND_OPTIONS,
+    ) -> dict[str, Any]:
+        return self.stego.encode_messages(
+            messages, posts, sender_user_id=sender_user_id, profile=profile, options=options
+        )
+
+    def run_multi_message_receiver(
+        self,
+        posts: list[dict[str, Any]],
+        sender_user_id: str,
+        *,
+        profile: TransportProfile = DEFAULT_TRANSPORT_PROFILE,
+        payload_transform: str | None = None,
+        post_roster: list[str] | None = None,
+        source_posts: list[dict[str, Any]] | None = None,
+        semantic_first: bool = False,
+    ) -> dict[str, Any]:
+        return self.receiver.run_messages(
+            posts,
+            sender_user_id,
+            profile=profile,
+            payload_transform=payload_transform,
+            post_roster=post_roster,
+            source_posts=source_posts,
+            semantic_first=semantic_first,
+        )
 
     def run_multi_frame_stego(
         self,

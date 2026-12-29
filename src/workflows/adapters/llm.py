@@ -344,6 +344,20 @@ def _openai_compatible_meta(
     return finish_reason, prompt_tokens, completion_tokens
 
 
+def _lm_studio_reasoning_meta(
+    data: dict[str, Any], message: dict[str, Any]
+) -> dict[str, int | bool | None]:
+    """Retain the server's counts and presence signal without its reasoning text."""
+    usage = data.get("usage")
+    details = usage.get("completion_tokens_details") if isinstance(usage, dict) else None
+    count = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    tokens = count if isinstance(count, int) else None
+    return {
+        "reasoning_tokens": tokens,
+        "reasoning_detected": bool(tokens) or bool(message.get("reasoning_content")),
+    }
+
+
 def _emit_llm_suspicion_logs(
     *,
     provider: str,
@@ -514,7 +528,15 @@ ProviderCaller = Callable[
 class LLMAdapter:
     """Adapter for LLM providers (OpenAI, Gemini, Groq, LM Studio)."""
 
-    def __init__(self):
+    lm_studio_response_format: dict[str, Any] | None = None
+    lm_studio_no_thinking: bool = False
+
+    def __init__(
+        self,
+        *,
+        lm_studio_response_format: dict[str, Any] | None = None,
+        lm_studio_no_thinking: bool = False,
+    ):
         self.openai_api_key = get_env("OPENAI_API_KEY")
         self.google_generative_language_api_keys: list[str] = (
             get_google_generative_language_api_keys()
@@ -524,6 +546,8 @@ class LLMAdapter:
         self.lm_studio_url = get_lm_studio_url()
         self.lm_studio_api_token = get_env("LM_STUDIO_API_TOKEN", "lm-studio")
         self.lm_studio_timeout_sec = get_lm_studio_request_timeout_seconds()
+        self.lm_studio_response_format = lm_studio_response_format
+        self.lm_studio_no_thinking = lm_studio_no_thinking
         self.last_call_metadata: dict[str, Any] = {}
 
     def _log_workflow_llm_turn(
@@ -1028,6 +1052,11 @@ class LLMAdapter:
             }
             if max_tokens:
                 payload["max_tokens"] = max_tokens
+            if self.lm_studio_response_format is not None:
+                payload["response_format"] = self.lm_studio_response_format
+            if self.lm_studio_no_thinking:
+                # The server's default may change when a model is reloaded.
+                payload["reasoning_effort"] = "none"
             response = requests.post(
                 url, headers=headers, json=payload, timeout=self.lm_studio_timeout_sec
             )
@@ -1036,7 +1065,12 @@ class LLMAdapter:
             choices = data.get("choices", [])
             if not choices:
                 raise RuntimeError("No choices in LM Studio response")
-            raw = choices[0]["message"]["content"] or ""
+            message = choices[0]["message"]
+            if self.lm_studio_no_thinking:
+                self.last_call_metadata.update(_lm_studio_reasoning_meta(data, message))
+                raw = message.get("content") or ""
+            else:
+                raw = message["content"] or ""
             text = _strip_lm_studio_control_envelope(_strip_redacted_thinking(raw))
             fr, pt, ct = _openai_compatible_meta(data)
             self._log_workflow_llm_turn(

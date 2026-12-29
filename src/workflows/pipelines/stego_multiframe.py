@@ -7,9 +7,11 @@ from workflows.pipelines.stego_comment_tree import planned_parent_id
 from workflows.utils.angle_artifact import assert_single_sampler_lane
 from workflows.utils.protocol_utils import stable_hash
 from workflows.utils.stego_codec import (
+    MULTI_FRAME_TEXT_PREFIX,
     augment_post_with_recoverable_selection_bits,
     build_multi_frame_stream,
     comment_selection_index,
+    encode_elias_gamma,
     selection_channel_capacity_report,
 )
 
@@ -68,6 +70,15 @@ def planned_frame(
     }
 
 
+def _frame_stream(prepared: dict[str, Any], count: int) -> dict[str, Any]:
+    dictionary = prepared.get("compression", {}).get("method") == "dictionary"
+    return build_multi_frame_stream(
+        prepared["payload_bits"],
+        count,
+        dictionary_text=prepared["protected_payload"] if dictionary else None,
+    )
+
+
 def plan_payload_frames(
     payload: str, prepared: dict[str, Any], posts: list[dict[str, Any]], max_frames_per_post: int
 ) -> dict[str, Any]:
@@ -75,17 +86,16 @@ def plan_payload_frames(
     payload_bits = prepared["payload_bits"]
     slots = multi_frame_slots(posts, max_frames_per_post)
     available_capacity = sum(int(slot["capacity"]) for slot in slots)
-    selected = next(
-        (
-            (candidate, count)
-            for count in range(1, len(slots) + 1)
-            if (candidate := build_multi_frame_stream(payload_bits, count))
-            and sum(int(slot["capacity"]) for slot in slots[:count])
-            >= len(candidate["stream_bits"])
-        ),
-        None,
-    )
-    if selected is None:
+    # Only the gamma-coded count changes size. Avoid checksumming every prefix.
+    template = _frame_stream(prepared, 1)
+    fixed_size = len(template["stream_bits"]) - len(encode_elias_gamma(1))
+    capacity = 0
+    count = 0
+    for count, slot in enumerate(slots, start=1):
+        capacity += int(slot["capacity"])
+        if capacity >= fixed_size + len(encode_elias_gamma(count)):
+            break
+    else:
         return {
             "succeeded": False,
             "payload": payload,
@@ -96,12 +106,10 @@ def plan_payload_frames(
             "prepared_payload": prepared,
             "remaining_bits": payload_bits,
             "available_capacity_bits": available_capacity,
-            "required_capacity_bits": len(
-                build_multi_frame_stream(payload_bits, max(1, len(slots)))["stream_bits"]
-            ),
+            "required_capacity_bits": fixed_size + len(encode_elias_gamma(max(1, count))),
             "error": "Insufficient multi-frame capacity for compact payload stream",
         }
-    stream, count = selected
+    stream = template if count == 1 else _frame_stream(prepared, count)
     cursor = 0
     frames = []
     for index, slot in enumerate(slots[:count]):
@@ -134,7 +142,7 @@ def plan_payload_frames(
 ContextPostResolver = Callable[[dict[str, Any], str | None], dict[str, Any]]
 
 
-def _parent_for_stream_bits(post: dict[str, Any], bits: str) -> str | None:
+def parent_for_stream_bits(post: dict[str, Any], bits: str) -> str | None:
     """Resolve the parent channel before a parent-conditioned tangent DB exists."""
     probe = dict(post)
     if not probe.get("angles"):
@@ -143,43 +151,95 @@ def _parent_for_stream_bits(post: dict[str, Any], bits: str) -> str | None:
     return planned_parent_id(augmentation)
 
 
-def _contextual_frames_for_stream(
-    stream_bits: str,
-    slots: list[dict[str, Any]],
-    count: int,
-    resolver: ContextPostResolver,
-) -> tuple[list[dict[str, Any]], int]:
-    frames: list[dict[str, Any]] = []
-    cursor = 0
-    for index, slot in enumerate(slots[:count]):
-        base_report = selection_channel_capacity_report(slot["post"])
-        parent_width = int(base_report["comment_recoverable_bits"])
-        parent_bits = stream_bits[cursor : cursor + parent_width]
-        parent_id = _parent_for_stream_bits(slot["post"], parent_bits)
-        resolved_post = resolver(slot["post"], parent_id)
-        resolved_report = selection_channel_capacity_report(resolved_post)
-        capacity = int(resolved_report["recoverable_capacity_bits"])
-        contextual_slot = {
-            **slot,
-            "post": resolved_post,
-            "capacity": capacity,
-            "capacity_report": resolved_report,
-        }
-        frame = planned_frame(contextual_slot, index, stream_bits, cursor)
-        frame["parent_recoverable_width"] = parent_width
-        frame["tangent_recoverable_width"] = int(
-            resolved_report["tangent_recoverable_bits"]
-        )
-        frame["context_dictionary_id"] = (
-            resolved_post.get("angle_artifact", {}).get("dictionary_id")
-        )
-        frame["tangent_hash"] = resolved_post.get("angle_artifact", {}).get(
-            "tangent_hash"
-        )
-        frame["_context_post"] = resolved_post
-        frames.append(frame)
-        cursor += capacity
-    return frames, cursor
+class _ContextualChannels:
+    """Cache per-parent capacities while testing the header's candidate frame counts."""
+
+    def __init__(
+        self, posts: list[dict[str, Any]], limit: int, resolver: ContextPostResolver
+    ) -> None:
+        self.posts = posts
+        self.resolver = resolver
+        self.indices = [i for i in range(len(posts)) for _ in range(max(0, limit))]
+        self.widths = [
+            selection_channel_capacity_report(post)["comment_recoverable_bits"] for post in posts
+        ]
+        self.resolved: dict[tuple[int, str], dict[str, Any]] = {}
+        self.empty_prefix: dict[int, int] = {}
+
+    def channel(self, index: int, bits: str, offset: int) -> dict[str, Any]:
+        post_index = self.indices[index]
+        width = self.widths[post_index]
+        parent_bits = bits[offset : offset + width].ljust(width, "0")
+        key = (post_index, parent_bits)
+        if key not in self.resolved:
+            post = self.posts[post_index]
+            parent = parent_for_stream_bits(post, parent_bits)
+            context = self.resolver(post, parent)
+            report = selection_channel_capacity_report(context)
+            self.resolved[key] = {
+                "post_index": post_index,
+                "post": context,
+                "capacity": report["recoverable_capacity_bits"],
+                "capacity_report": report,
+            }
+        return self.resolved[key]
+
+    def count(self, prepared: dict[str, Any]) -> int | None:
+        # The count changes both the header bits and the selected parents. The
+        # first feasible count need not be found by a binary search.
+        template = _frame_stream(prepared, 1)
+        fixed = template["control_bits"][: len(MULTI_FRAME_TEXT_PREFIX)]
+        tail = template["stream_bits"][len(fixed) + len(encode_elias_gamma(1)) :]
+        lookahead = tail[: max(self.widths, default=0)]
+        reached: dict[tuple[int, int], tuple[int, int]] = {}
+        for count in range(1, len(self.indices) + 1):
+            prefix = fixed + encode_elias_gamma(count)
+            state = self._after_prefix(prefix, lookahead, count)
+            if state is None:
+                continue
+            # At the same next slot and bit offset into the fixed tail, all
+            # later decisions are identical. Extend this path only as needed.
+            index, offset = reached.get(state, state)
+            while index < count and offset < len(tail):
+                offset += self.channel(index, tail, offset)["capacity"]
+                index += 1
+            if offset >= len(tail):
+                return count
+            reached[state] = (index, offset)
+        return None
+
+    def _after_prefix(self, prefix: str, lookahead: str, count: int) -> tuple[int, int] | None:
+        bits = prefix + lookahead
+        offset = 0
+        start = 0
+        while (index := self.empty_prefix.get(start, start)) < count:
+            capacity = self.channel(index, bits, offset)["capacity"]
+            if not capacity and not self.widths[self.indices[index]]:
+                # With no parent bits, zero capacity is independent of the count.
+                self.empty_prefix[start] = index + 1
+                continue
+            start = index + 1
+            offset += capacity
+            if offset >= len(prefix):
+                return index + 1, offset - len(prefix)
+        return None
+
+    def frames(self, bits: str, count: int) -> tuple[list[dict[str, Any]], int]:
+        frames: list[dict[str, Any]] = []
+        cursor = 0
+        for index in range(count):
+            slot = self.channel(index, bits, cursor)
+            post = slot["post"]
+            frame = planned_frame(slot, index, bits, cursor)
+            report = slot["capacity_report"]
+            frame["parent_recoverable_width"] = self.widths[slot["post_index"]]
+            frame["tangent_recoverable_width"] = report["tangent_recoverable_bits"]
+            frame["context_dictionary_id"] = post.get("angle_artifact", {}).get("dictionary_id")
+            frame["tangent_hash"] = post.get("angle_artifact", {}).get("tangent_hash")
+            frame["_context_post"] = post
+            frames.append(frame)
+            cursor += slot["capacity"]
+        return frames, cursor
 
 
 def plan_payload_frames_contextual(
@@ -191,23 +251,10 @@ def plan_payload_frames_contextual(
 ) -> dict[str, Any]:
     """Plan frames in two stages: parent bits first, then verified tangent width."""
     assert_single_sampler_lane(posts)
-    slots = [
-        {"post": post, "post_index": post_index}
-        for post_index, post in enumerate(posts)
-        for _ in range(max(0, max_frames_per_post))
-        if int(selection_channel_capacity_report(post)["comment_choices"]) > 0
-    ]
+    channels = _ContextualChannels(posts, max_frames_per_post, resolver)
     payload_bits = prepared["payload_bits"]
-    selected: tuple[dict[str, Any], list[dict[str, Any]], int] | None = None
-    for count in range(1, len(slots) + 1):
-        stream = build_multi_frame_stream(payload_bits, count)
-        frames, consumed = _contextual_frames_for_stream(
-            stream["stream_bits"], slots, count, resolver
-        )
-        if consumed >= len(stream["stream_bits"]):
-            selected = stream, frames, consumed
-            break
-    if selected is None:
+    count = channels.count(prepared) if channels.indices else None
+    if count is None:
         return {
             "succeeded": False,
             "payload": payload,
@@ -218,7 +265,8 @@ def plan_payload_frames_contextual(
             "remaining_bits": payload_bits,
             "error": "Insufficient parent-conditioned multi-frame capacity",
         }
-    stream, frames, available = selected
+    stream = _frame_stream(prepared, count)
+    frames, available = channels.frames(stream["stream_bits"], count)
     return {
         "succeeded": True,
         "payload": payload,

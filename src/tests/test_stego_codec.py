@@ -8,6 +8,7 @@ from workflows.utils.stego_codec import (
     INVISIBLE_PAYLOAD_ONE,
     INVISIBLE_PAYLOAD_START,
     INVISIBLE_PAYLOAD_ZERO,
+    MULTI_FRAME_MAGIC,
     angle_selection_bit_width,
     augment_post,
     augment_post_with_selection_bits,
@@ -23,6 +24,7 @@ from workflows.utils.stego_codec import (
     frame_bits_across_posts,
     frame_payload_bits,
     get_bit_width,
+    multi_frame_text_crc,
     parse_framed_payload_bits,
     parse_multi_frame_stream,
     protect_payload,
@@ -199,6 +201,28 @@ def test_compact_multi_frame_stream_rejects_payload_corruption():
     changed = stream[:-33] + ("1" if stream[-33] == "0" else "0") + stream[-32:]
 
     assert parse_multi_frame_stream(changed, expected_frame_count=2) is None
+
+
+def test_dictionary_stream_checks_both_text_and_wire_bits():
+    text = "موعد اللقاء عند الظهر"
+    payload_bits = "10101010"
+    frame = build_multi_frame_stream(payload_bits, 3, dictionary_text=text)
+    bits = frame["stream_bits"]
+    decoded = parse_multi_frame_stream(bits + "00", 3)
+    assert decoded["protocol"] == "multi_frame_text_crc32_v3"
+    assert decoded["payload_bits"] == payload_bits
+    assert decoded["payload_bit_length"] == len(payload_bits)
+    assert decoded["text_crc"] == multi_frame_text_crc(text)
+    assert decoded["integrity_bits"] == frame["integrity_bits"]
+    assert len(frame["integrity_bits"]) == 64
+    assert decoded["protocol_overhead_bits"] == len(bits) - len(payload_bits)
+    # Include the version bit, the pointer, both checksums and truncation.
+    for i in [len(MULTI_FRAME_MAGIC) + 1, len(bits) - 65, len(bits) - 33, len(bits) - 1]:
+        changed = bits[:i] + ("1" if bits[i] == "0" else "0") + bits[i + 1 :]
+        assert parse_multi_frame_stream(changed, 3) is None
+    assert parse_multi_frame_stream(bits[:-1], 3) is None
+    with pytest.raises(ValueError, match="dictionary"):
+        build_multi_frame_stream("010", 1, dictionary_text=text)
 
 
 def test_legacy_multi_frame_stream_is_parseable_but_unverified():

@@ -56,6 +56,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--posts-per-sample", type=int, default=1)
     parser.add_argument("--max-frames-per-post", type=int, default=3)
     parser.add_argument("--max-retries", type=int, default=1)
+    parser.add_argument("--ranked-validation", action="store_true")
+    parser.add_argument("--strict-decode", action="store_true")
     parser.add_argument("--payload", default=None)
     parser.add_argument(
         "--payload-source",
@@ -256,13 +258,14 @@ def _write_frames(
 
 
 def _decode_check(
-    receiver: ReceiverPipeline, encoded: dict[str, Any], payload: str
+    receiver: ReceiverPipeline, encoded: dict[str, Any], payload: str, *, strict_decode: bool
 ) -> dict[str, Any]:
     decoded = receiver.run_multi_frame(
         encoded["posts"],
         "sender",
         ordered_frame_refs=encoded["ordered_frame_refs"],
         payload_transform=encoded.get("payload_transform") or "plain",
+        strict_decode=strict_decode,
     )
     return {
         "succeeded": bool(decoded.get("succeeded")),
@@ -286,6 +289,7 @@ def _run_sample(
         batch,
         max_frames_per_post=args.max_frames_per_post,
         max_retries=args.max_retries,
+        ranked_validation=args.ranked_validation,
     )
     _save_sample_inputs(encoded, output_dir.parent, sample_index)
     record: dict[str, Any] = {
@@ -304,7 +308,9 @@ def _run_sample(
         return record
     record["entries"] = _write_frames(encoded, batch, payload, output_dir, sample_index)
     if not args.skip_receiver_decode:
-        record["decode"] = _decode_check(receiver, encoded, payload)
+        record["decode"] = _decode_check(
+            receiver, encoded, payload, strict_decode=args.strict_decode
+        )
         record["succeeded"] = bool(
             record["decode"]["succeeded"] and record["decode"]["payload_match"]
         )
@@ -382,6 +388,8 @@ def main() -> int:
         "sampler": get_workflow_context_sampler(),
         "settings": get_workflow_encoding_settings(),
         "encode_path": "encode_payload_frames",
+        "strict_decode": args.strict_decode,
+        "ranked_validation": args.ranked_validation,
         "payload_source": args.payload_source,
         "samples_requested": args.samples,
         "samples_succeeded": sum(1 for r in records if r.get("succeeded")),

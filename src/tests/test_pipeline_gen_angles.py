@@ -558,3 +558,35 @@ def test_process_post_id_prefers_tagged_source_when_present():
     pipeline.process_post_id("p1", step="angles-step", tag="exp")
 
     assert calls[0] == ("p1_exp.json", "angles-step")
+
+
+def test_extractive_angles_reject_short_fragments_urls_and_code_blocks(
+    monkeypatch, clear_workflow_capacity_env
+):
+    monkeypatch.setenv("WORKFLOW_ANGLES_GENERATION_MODE", "extractive_zero_kld")
+    pipeline = GenAnglesPipeline.__new__(GenAnglesPipeline)
+    pipeline.backend = SimpleNamespace()
+    post = {
+        "id": "p-javahelp",
+        "title": "Help with Swing painting",
+        "comments": [
+            {"id": "c1", "body": "Correct."},
+            {"id": "c2", "body": "https://imgur.com/a/fgoFFis"},
+            {"id": "c3", "body": "width = scanner.nextDouble();"},
+            {
+                "id": "c4",
+                "body": (
+                    "```java\npublic static void main(String[] args) { return; }\n```\n"
+                    "    System.out.println(result);\n"
+                    "> Override paintComponent on a JPanel instead of overriding paint on JFrame."
+                ),
+            },
+        ],
+    }
+
+    out = pipeline.preview_post(post)
+    tangents = [angle["tangent"] for angle in out["post"]["angles"]]
+
+    assert tangents == [
+        "Override paintComponent on a JPanel instead of overriding paint on JFrame."
+    ]

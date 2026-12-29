@@ -35,6 +35,7 @@ from workflows.pipelines.stego_candidates import StegoCandidateEngine
 from workflows.pipelines.stego_comment_tree import (
     append_comment_to_tree as _append_comment_to_tree,
 )
+from workflows.pipelines.stego_comment_tree import build_pre_sender_post_all
 from workflows.pipelines.stego_comment_tree import clone_post as _clone_post
 from workflows.pipelines.stego_contextuality import (
     contextuality_gate as _contextuality_gate,  # noqa: F401
@@ -58,7 +59,9 @@ from workflows.pipelines.stego_results import (
 from workflows.pipelines.stego_results import encode_exception_result as _encode_exception_result
 from workflows.pipelines.stego_results import encode_failure_result as _encode_failure_result
 from workflows.pipelines.stego_results import encode_success_result as _encode_success_result
+from workflows.pipelines.transport import DEFAULT_SEND_OPTIONS, SendOptions, send_messages
 from workflows.utils import stego_codec
+from workflows.utils.comment_overlap import CommentIndex
 from workflows.utils.output_results_shape import (
     assert_valid_n8n_stego_artifact,
     n8n_save_object_body,
@@ -82,6 +85,7 @@ from workflows.utils.stego_codec import (
 from workflows.utils.stego_codec import (
     compress_payload as codec_compress_payload,
 )
+from workflows.utils.transport_codec import DEFAULT_TRANSPORT_PROFILE, TransportProfile
 from workflows.utils.workflow_llm_prompts import get_prompts, stego_encode_prompts_for_style
 
 # Backward-compatible names for tests and callers.
@@ -132,18 +136,28 @@ STEGO_LLM_JSON_STRING_COUNT = 3
 
 
 def _stego_clean_json_string_list(items: Any) -> list[str]:
-    if not isinstance(items, list):
+    if not isinstance(items, list) or len(items) != STEGO_LLM_JSON_STRING_COUNT:
         return []
-    return [str(x).strip() for x in items if isinstance(x, str) and str(x).strip()]
+    if not all(isinstance(item, str) and item.strip() for item in items):
+        return []
+    return [item.strip() for item in items]
 
 
 def _stego_comment_strings_from_parsed(parsed: Any) -> list[str] | None:
-    """Three non-empty strings: top-level array or dict texts/comments/items/output."""
+    """Three non-empty strings in a JSON array or a recognized wrapper."""
     direct = _stego_clean_json_string_list(parsed)
     if direct:
         return direct if len(direct) == STEGO_LLM_JSON_STRING_COUNT else None
     if isinstance(parsed, dict):
-        for key in ("texts", "comments", "items", "output"):
+        for key in (
+            "texts",
+            "comments",
+            "replies",
+            "candidates",
+            "candidate_replies",
+            "items",
+            "output",
+        ):
             clean = _stego_clean_json_string_list(parsed.get(key))
             if clean and len(clean) == STEGO_LLM_JSON_STRING_COUNT:
                 return clean
@@ -328,6 +342,14 @@ class StegoPipeline:
             build_shared_payload_dictionary(posts or []) if payload_transform == "plain" else []
         )
         compressed = self._compress_payload(protected_payload, dictionary)
+        if (
+            compressed.get("method") == "dictionary"
+            and compressed["compressedLength"] + stego_codec.MULTI_FRAME_CRC_BITS
+            >= compressed["originalLength"] + 1
+        ):
+            # A pointer stream also needs the decoded-text checksum. Avoid
+            # making the result larger or dictionary-dependent for no saving.
+            compressed = self._compress_payload(protected_payload, [])
         compressed_bits = compressed.get("compressed", "")
         if not isinstance(compressed_bits, str) or set(compressed_bits) - {"0", "1"}:
             raise RuntimeError("Prepared multi-frame payload bits are invalid")
@@ -362,6 +384,21 @@ class StegoPipeline:
             payload, prepared, posts, max_frames_per_post, resolve
         )
 
+    def encode_messages(
+        self,
+        messages: dict[int, str] | list[str],
+        posts: list[dict[str, Any]],
+        *,
+        sender_user_id: str = "sender",
+        profile: TransportProfile = DEFAULT_TRANSPORT_PROFILE,
+        options: SendOptions = DEFAULT_SEND_OPTIONS,
+    ) -> dict[str, Any]:
+        """Interleave streams on shared posts, retaining generation failures as erasures."""
+        streams = dict(enumerate(messages)) if isinstance(messages, list) else messages
+        return send_messages(
+            self.encode_binary_selection_bits, streams, posts, sender_user_id, profile, options
+        )
+
     def encode_payload_frames(
         self,
         payload: str,
@@ -369,13 +406,22 @@ class StegoPipeline:
         max_frames_per_post: int = 3,
         tag: str | None = None,
         max_retries: int = 0,
+        *,
+        ranked_validation: bool = False,
     ) -> dict[str, Any]:
+        # Match the receiver's snapshot even when earlier messages share these posts.
+        post_ids = {str(post.get("id") or "").strip() for post in posts}
+        if "" in post_ids or len(post_ids) != len(posts):
+            raise ValueError("Multi-frame encoding requires distinct, nonempty post IDs")
+        original_posts = posts
+        posts = [build_pre_sender_post_all(post, "sender") for post in posts]
         plan = self.plan_payload_frames(payload, posts, max_frames_per_post=max_frames_per_post)
         if not plan.get("succeeded"):
             return plan
-        posts_out = [_clone_post(post) for post in posts]
+        posts_out = [_clone_post(post) for post in original_posts]
         encoded_frames: list[dict[str, Any]] = []
         created_utc_base = int(time.time())
+        validation = {"ranked_validation": True} if ranked_validation else {}
         for global_frame_index, frame in enumerate(plan["frames"]):
             post = frame.get("_context_post") or posts[frame["post_index"]]
             embedding_plan = frame.get("embedding_plan", {})
@@ -385,6 +431,7 @@ class StegoPipeline:
                 post=post,
                 tag=tag,
                 max_retries=max_retries,
+                **validation,
             )
             frame_result = dict(frame)
             frame_result.pop("_context_post", None)
@@ -399,7 +446,7 @@ class StegoPipeline:
                     "failed_frame_index": global_frame_index,
                     "error": f"Frame generation failed at index {global_frame_index}",
                 }
-            comment_id = f"mf_{global_frame_index + 1}"
+            comment_id = f"mf_{uuid4().hex}"
             created_utc = created_utc_base + global_frame_index
             comment = {
                 "id": comment_id,
@@ -680,9 +727,8 @@ class StegoPipeline:
         )
         raise RuntimeError(
             "Stego LLM output must be valid JSON: exactly "
-            f"{STEGO_LLM_JSON_STRING_COUNT} non-empty strings (array or "
-            "object with texts/comments/items/output), optionally in a "
-            "markdown code fence â€” no prose before/after."
+            f"{STEGO_LLM_JSON_STRING_COUNT} non-empty strings in an array or recognized wrapper, "
+            "optionally in a markdown code fence without surrounding prose."
         )
 
     def _generate_candidate_groups(
@@ -787,6 +833,8 @@ class StegoPipeline:
         selected_angle: dict[str, Any],
         post_augmentation: PostAugmentation,
         encode_run_id: str = "",
+        ranked: bool = False,
+        source_comments: CommentIndex | None = None,
     ) -> dict[str, Any]:
         t_eval = time.perf_counter()
         result = self._candidate_engine().evaluate(
@@ -794,6 +842,8 @@ class StegoPipeline:
             tangents_db=tangents_db,
             selected_angle=selected_angle,
             post_augmentation=post_augmentation,
+            ranked=ranked,
+            source_comments=source_comments,
         )
         candidate_count = len(result["validationDetails"]["candidates"])
         elapsed_ms = _elapsed_ms_since(t_eval)
@@ -1271,6 +1321,9 @@ class StegoPipeline:
         post: dict[str, Any],
         tag: str | None = None,
         max_retries: int | None = None,
+        *,
+        ranked_validation: bool = False,
+        reject_source_overlap: bool = False,
     ) -> dict[str, Any]:
         """Diagnostic encode path that scans prepared selection-channel bits directly."""
         angles = post.get("angles", [])
@@ -1338,6 +1391,11 @@ class StegoPipeline:
                 **_diagnostic_bits_fields(bits, post_augmentation),
             }
 
+        source_comments = None
+        if reject_source_overlap:
+            source_comments = CommentIndex(
+                str(c.get("body") or "") for c in flatten_comments(post.get("comments") or [])
+            )
         retry_count = 0
         configured_prompt_style = str(get_workflow_stego_prompt_style())
         while retry_count <= resolved_max_retries:
@@ -1361,6 +1419,8 @@ class StegoPipeline:
                     selected_angle=selected_angle,
                     post_augmentation=post_augmentation,
                     encode_run_id=encode_run_id,
+                    ranked=ranked_validation,
+                    source_comments=source_comments,
                 )
                 if validation.get("succeeded"):
                     accepted_candidate = validation.get("accepted_candidate") or {}
@@ -1586,7 +1646,6 @@ class StegoPipeline:
             bool(result.get("succeeded")),
         )
         return result
-
 
     # Public experiment interfaces; retain legacy helper names for compatibility.
     augment_post = _augment_post

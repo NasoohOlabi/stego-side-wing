@@ -51,6 +51,8 @@ FRAME_HEADER_BITS = (
 )
 MULTI_FRAME_MAGIC = "1010010110100101"
 MULTI_FRAME_VERSION = "10"
+MULTI_FRAME_TEXT_PREFIX = MULTI_FRAME_MAGIC + "11"
+MULTI_FRAME_PREFIXES = (MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION, MULTI_FRAME_TEXT_PREFIX)
 MULTI_FRAME_CRC_BITS = 32
 
 
@@ -78,22 +80,41 @@ def decode_elias_gamma(bits: str, offset: int = 0) -> tuple[int, int] | None:
     return int(bits[first_one:end], 2), end
 
 
+def multi_frame_text_crc(text: str) -> str:
+    """Cover the text that dictionary pointers must reconstruct at the receiver."""
+    return format(zlib.crc32(text.encode("utf-8")), f"0{MULTI_FRAME_CRC_BITS}b")
+
+
+def _wire_checksum(body: str, text_bound: bool) -> str:
+    # Keep v2 byte-for-byte compatible. Bind v3 to a distinct prefix so a
+    # damaged version bit cannot silently remove the text integrity check.
+    checked = MULTI_FRAME_TEXT_PREFIX + body if text_bound else body
+    return format(bits_crc32(checked), f"0{MULTI_FRAME_CRC_BITS}b")
+
+
 @validate_call
-def build_multi_frame_stream(payload_bits: str, frame_count: int) -> dict[str, Any]:
-    """Build a versioned count, length, payload, and CRC multi-frame stream."""
+def build_multi_frame_stream(
+    payload_bits: str, frame_count: int, *, dictionary_text: str | None = None
+) -> dict[str, Any]:
+    """Frame bits, optionally binding dictionary references to their decoded text."""
     if set(payload_bits) - {"0", "1"}:
         raise ValueError("Payload bits must contain only '0' and '1'")
     if not payload_bits:
         raise ValueError("Multi-frame payload bits must not be empty")
+    text_bound = dictionary_text is not None
+    if text_bound and not payload_bits.startswith("1"):
+        raise ValueError("Only dictionary-compressed frames need a text checksum")
+    text_crc = multi_frame_text_crc(dictionary_text) if dictionary_text is not None else ""
+    prefix = MULTI_FRAME_TEXT_PREFIX if text_bound else MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION
     count_bits = encode_elias_gamma(frame_count)
-    length_bits = encode_elias_gamma(len(payload_bits))
-    control_bits = MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION + count_bits + length_bits
-    checksum_bits = format(bits_crc32(payload_bits), f"0{MULTI_FRAME_CRC_BITS}b")
+    body = payload_bits + text_crc
+    control_bits = prefix + count_bits + encode_elias_gamma(len(body))
+    checksum_bits = text_crc + _wire_checksum(body, text_bound)
     return {
         "stream_bits": control_bits + payload_bits + checksum_bits,
         "control_bits": control_bits,
         "integrity_bits": checksum_bits,
-        "protocol": "multi_frame_crc32_v2",
+        "protocol": "multi_frame_text_crc32_v3" if text_bound else "multi_frame_crc32_v2",
         "frame_count": frame_count,
         "payload_bit_length": len(payload_bits),
     }
@@ -101,42 +122,58 @@ def build_multi_frame_stream(payload_bits: str, frame_count: int) -> dict[str, A
 
 @validate_call
 def parse_multi_frame_stream(bits: str, expected_frame_count: int) -> dict[str, Any] | None:
-    """Parse current CRC streams or legacy streams, marking legacy as unverified."""
-    versioned = bits.startswith(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION)
-    offset = len(MULTI_FRAME_MAGIC + MULTI_FRAME_VERSION) if versioned else 0
+    """Parse framing. A v3 text checksum must also be checked after decompression."""
+    return inspect_multi_frame_stream(bits, expected_frame_count)[0]
+
+
+def inspect_multi_frame_stream(
+    bits: str, expected_frame_count: int
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return decoded framing or the protocol name on a wire checksum failure."""
+    versioned = bits.startswith(MULTI_FRAME_PREFIXES)
+    text_bound = bits.startswith(MULTI_FRAME_TEXT_PREFIX)
+    offset = len(MULTI_FRAME_TEXT_PREFIX) if versioned else 0
     count = decode_elias_gamma(bits, offset)
     if count is None:
-        return None
+        return None, None
     frame_count, offset = count
     length = decode_elias_gamma(bits, offset)
     if length is None:
-        return None
+        return None, None
     payload_bit_length, payload_start = length
     payload_end = payload_start + payload_bit_length
     if frame_count != expected_frame_count or payload_end > len(bits):
-        return None
+        return None, None
     checksum_end = payload_end + MULTI_FRAME_CRC_BITS if versioned else payload_end
     if checksum_end > len(bits):
-        return None
-    checksum_bits = bits[payload_end:checksum_end]
-    if versioned and checksum_bits != format(
-        bits_crc32(bits[payload_start:payload_end]), f"0{MULTI_FRAME_CRC_BITS}b"
-    ):
-        return None
+        return None, None
     padding_bits = bits[checksum_end:]
     if set(padding_bits) - {"0"}:
-        return None
+        return None, None
+    protocol = "multi_frame_text_crc32_v3" if text_bound else "multi_frame_crc32_v2"
+    if versioned and bits[payload_end:checksum_end] != _wire_checksum(
+        bits[payload_start:payload_end], text_bound
+    ):
+        return None, protocol
+    text_crc = None
+    if text_bound:
+        if payload_bit_length <= MULTI_FRAME_CRC_BITS or bits[payload_start] != "1":
+            return None, None
+        text_crc = bits[payload_end - MULTI_FRAME_CRC_BITS : payload_end]
+        payload_end -= MULTI_FRAME_CRC_BITS
+    checksum_bits = bits[payload_end:checksum_end]
     return {
         "frame_count": frame_count,
-        "payload_bit_length": payload_bit_length,
+        "payload_bit_length": payload_end - payload_start,
         "payload_bits": bits[payload_start:payload_end],
         "control_bits": bits[:payload_start],
-        "protocol": "multi_frame_crc32_v2" if versioned else "multi_frame_count_length_v1",
+        "protocol": protocol if versioned else "multi_frame_count_length_v1",
         "integrity_verified": versioned,
         "integrity_bits": checksum_bits,
+        "text_crc": text_crc,
         "protocol_overhead_bits": payload_start + len(checksum_bits),
         "padding_bits": padding_bits,
-    }
+    }, None
 
 
 @validate_call
@@ -607,8 +644,8 @@ def _comment_id_aliases(comment_id: Any) -> list[str]:
     if not isinstance(comment_id, str):
         return []
     aliases = [comment_id]
-    if "_" in comment_id:
-        aliases.append(comment_id.split("_", 1)[1])
+    if comment_id.startswith("t1_"):
+        aliases.append(comment_id[3:])
     return aliases
 
 
@@ -651,8 +688,8 @@ def _picked_comment_chain(
             break
 
         parent = comment_map.get(str(parent_id))
-        if parent is None and isinstance(parent_id, str) and "_" in parent_id:
-            parent = comment_map.get(parent_id.split("_", 1)[1])
+        if parent is None and isinstance(parent_id, str) and parent_id.startswith("t1_"):
+            parent = comment_map.get(parent_id[3:])
         if parent is None or parent is current:
             break
         current = parent
@@ -681,9 +718,10 @@ def observed_comment_selection_index(post: dict[str, Any], parent_id: Any) -> in
         post_aliases = {post_id, f"t3_{post_id}"}
         if parent_id in post_aliases:
             return 0
-    parent_aliases = set(_comment_id_aliases(parent_id))
+    target = parent_id.removeprefix("t1_")
     for idx, comment in enumerate(flatten_comments(post.get("comments", [])), start=1):
-        if parent_aliases & set(_comment_id_aliases(comment.get("id"))):
+        key = comment.get("id")
+        if target and isinstance(key, str) and key.removeprefix("t1_") == target:
             return idx
     return None
 

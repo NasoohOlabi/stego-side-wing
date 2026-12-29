@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+from services.evaluation_template import judge_object, render_evaluation_template  # noqa: E402
 from workflows.adapters.llm import LLMAdapter  # noqa: E402
 
 METRICS = {
@@ -44,11 +45,8 @@ def build_tasks(
 
 
 def parse_result(raw: str) -> dict[str, Any]:
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        parsed = {}
-    score = parsed.get("score") if isinstance(parsed, dict) else None
+    parsed = judge_object(raw)
+    score = parsed.get("score")
     valid_score = (
         score
         if isinstance(score, int) and not isinstance(score, bool) and 1 <= score <= 5
@@ -56,7 +54,7 @@ def parse_result(raw: str) -> dict[str, Any]:
     )
     return {
         "score": valid_score,
-        "rationale": parsed.get("rationale") if isinstance(parsed, dict) else None,
+        "rationale": parsed.get("rationale"),
     }
 
 
@@ -84,7 +82,10 @@ def main() -> int:
             if task["task_id"] in done:
                 continue
             raw = llm.call_llm(
-                template.format(**task), provider=args.provider, model=args.model, temperature=0.0
+                render_evaluation_template(template, task),
+                provider=args.provider,
+                model=args.model,
+                temperature=0.0,
             )
             result = {
                 **task,
